@@ -177,6 +177,8 @@ class SafetyLayer:
 
     # ----------------------------------------------------------------- verify
     def _tolerance(self, postcondition: str, tolerance_m: float | None) -> float:
+        if postcondition not in POSTCONDITIONS:
+            return 0.0  # verify() reports the unknown postcondition; do not raise here
         section = self.cfg['verification'].get(postcondition, {})
         if tolerance_m is not None:
             return _finite_number(tolerance_m, 'tolerance_m')

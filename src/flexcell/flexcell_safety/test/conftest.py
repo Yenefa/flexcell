@@ -54,6 +54,6 @@ def make_world(make_object, make_robot):
 def make_req():
     def _make(capability='move_ee', resolved=None, request_id='r-1', program_id='p-1',
               simulated_s=0.0, backend='sim'):
-        return ActionRequest(capability, {} if resolved is None else dict(resolved),
-                             request_id, program_id, simulated_s, backend)
+        payload = {} if resolved is None else (dict(resolved) if isinstance(resolved, dict) else resolved)
+        return ActionRequest(capability, payload, request_id, program_id, simulated_s, backend)
     return _make
