@@ -135,7 +135,9 @@ class Context:
         count = int(n)
         if count < 0:
             raise ValueError("ctx.iters(n) needs n >= 0")
-        return range(min(count, self._budget.max_loop_iters))
+        # No silent truncation: the injected __guard__ raises ERR_LOOP_LIMIT
+        # on the iteration that exceeds the budget.
+        return range(count)
 
     def __repr__(self):
         return "<ctx: call, observe, log, now, iters, state>"

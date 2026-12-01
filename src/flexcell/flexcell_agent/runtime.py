@@ -41,6 +41,12 @@ from .sandbox import ProgramRejected, prepare
 
 WORKER_FILENAME = 'worker.py'
 
+# High-frequency events (loops/logs) are capped; terminal events must always
+# be recorded so an over-budget run still says WHY it stopped.
+TERMINAL_TRACE = frozenset({
+    'start', 'reject', 'timeout', 'abort', 'limit', 'exception', 'done',
+})
+
 
 @dataclass(frozen=True)
 class RunLimits:
@@ -122,7 +128,7 @@ def run_program(source: str, broker: Any, limits: Any = None, *,
 
     def add_trace(kind: str, detail: Mapping[str, object] = None) -> None:
         nonlocal seq
-        if len(trace) >= budget.max_trace_events:
+        if len(trace) >= budget.max_trace_events and kind not in TERMINAL_TRACE:
             return
         seq += 1
         trace.append(TraceEvent(seq=seq, t=time.monotonic() - started,

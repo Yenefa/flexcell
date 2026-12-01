@@ -333,7 +333,7 @@ class FakeBackend(SkillBackend):
         name = str(request.resolved.get('object_name', ''))
         raw = {'detail': 'fake %s succeeded' % spec.name,
                'reported_status': 'SUCCESS', 'error_code': 0,
-               'outcome': 0, 'status': 1}
+               'outcome': 0, 'status': 1, 'position_error_m': 0.0}
         if name and name in self.world.objects:
             pose = list(self.world.objects[name].pose)
             raw['object_pose_before'] = pose

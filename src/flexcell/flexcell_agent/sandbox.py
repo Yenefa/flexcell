@@ -144,12 +144,30 @@ class _Validator(ast.NodeVisitor):
         self.source = source
         self._lines = source.splitlines()
         self._def_depth = 0
+        # Names the program defines/imports itself. Calls to them are fine:
+        # a helper function named 'diagnose' is not a builtin escape.
+        self._user_functions = set()
+        self._math_imports = set()
+        self._math_modules = {'math'}
         self.loops = 0
         self.functions = 0
         self.calls = 0
         self.max_line = 0
 
     # -- helpers ---------------------------------------------------------
+    def _collect_names(self, tree: ast.Module) -> None:
+        """Pre-pass: user functions and math imports are legitimate callables."""
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef):
+                self._user_functions.add(node.name)
+            elif isinstance(node, ast.ImportFrom) and node.module == 'math':
+                for alias in node.names:
+                    self._math_imports.add(alias.asname or alias.name)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == 'math' and alias.asname:
+                        self._math_modules.add(alias.asname)
+
     def _fail(self, node: ast.AST, reason: str, rule: str = 'language-subset'):
         lineno = int(getattr(node, 'lineno', 0) or 0)
         snippet = ''
@@ -178,11 +196,10 @@ class _Validator(ast.NodeVisitor):
                        rule='forbidden-name')
         self.generic_visit(node)
 
-    @staticmethod
-    def _is_math_attribute(node: ast.AST) -> bool:
+    def _is_math_attribute(self, node: ast.AST) -> bool:
         return (isinstance(node, ast.Attribute)
                 and isinstance(node.value, ast.Name)
-                and node.value.id == 'math'
+                and node.value.id in self._math_modules
                 and node.attr in MATH_ATTRIBUTES)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
@@ -212,6 +229,9 @@ class _Validator(ast.NodeVisitor):
             if func.id in FORBIDDEN_NAMES:
                 self._fail(node, 'calling %r is not allowed in a program' % func.id,
                            rule='forbidden-call')
+            if func.id in self._user_functions or func.id in self._math_imports:
+                self.generic_visit(node)
+                return
             if func.id not in ALLOWED_BUILTIN_CALLS:
                 self._fail(node, 'calling %r is not allowed; allowed calls are %s and the ctx API'
                            % (func.id, ', '.join(sorted(ALLOWED_BUILTIN_CALLS))),
@@ -245,13 +265,15 @@ class _Validator(ast.NodeVisitor):
     # -- functions -------------------------------------------------------
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         if node.decorator_list:
-            self._fail(node, 'decorators are not allowed on program functions')
+            self._fail(node, 'decorators are not allowed on program functions',
+                       rule='forbidden-syntax')
         if self._def_depth >= MAX_FUNCTION_NESTING:
             self._fail(node, 'functions may be nested at most %d level(s)'
                        % MAX_FUNCTION_NESTING, rule='function-nesting')
         args = node.args
         if args.vararg is not None or args.kwarg is not None:
-            self._fail(node, '*args/**kwargs are not allowed on program functions')
+            self._fail(node, '*args/**kwargs are not allowed on program functions',
+                       rule='forbidden-syntax')
         for a in list(args.args) + list(getattr(args, 'posonlyargs', [])) + list(args.kwonlyargs):
             if a.arg.startswith('__'):
                 self._fail(node, 'parameter %r is reserved (dunder name)' % a.arg, rule='dunder')
@@ -281,7 +303,8 @@ class _Validator(ast.NodeVisitor):
         elif isinstance(target, ast.Name):
             name = target.id
         elif target is None:
-            self._fail(node, 'a bare raise is not allowed in a program')
+            self._fail(node, 'a bare raise is not allowed in a program',
+                       rule='forbidden-syntax')
         if name not in ALLOWED_RAISE:
             self._fail(node, 'raise is limited to %s; got %r'
                        % (', '.join(sorted(ALLOWED_RAISE)), name or 'a non-exception expression'),
@@ -343,6 +366,7 @@ def validate(source: str) -> Tuple[ast.Module, LanguageStats]:
         raise ProgramRejected('syntax error: %s' % exc.msg,
                               lineno=int(exc.lineno or 0), rule='syntax') from None
     validator = _Validator(source)
+    validator._collect_names(tree)
     validator.visit(tree)
     stats = LanguageStats(lines=len(source.splitlines()),
                           node_count=sum(1 for _ in ast.walk(tree)),

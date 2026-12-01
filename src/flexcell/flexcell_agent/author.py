@@ -96,7 +96,9 @@ def _find_names(text: str, known: Sequence[str]) -> List[str]:
     }
     lowered = text.lower()
     for alias, mapped in aliases.items():
-        if alias in lowered:
+        hit = (re.search(r'\b' + re.escape(alias) + r'\b', lowered) is not None
+               if len(alias) == 1 else alias in lowered)
+        if hit:
             for name in mapped:
                 if name in known and name not in found:
                     found.append(name)
@@ -147,10 +149,18 @@ def _parse_task(task_text: str, world: Any, spec: Optional[Mapping[str, object]]
 
     objects = _find_names(text, known_objects)
     if not objects:
-        objects = [str(spec['object']) if 'object' in spec else known_objects[0]]
+        objects = [known_objects[0]]
+    # An explicit spec is authoritative: it must not be overridden by an
+    # incidental single-letter match in the natural-language instruction.
+    if spec.get('object') is not None:
+        objects = [str(spec['object'])] + [o for o in objects if o != str(spec['object'])]
+    elif spec.get('object_names'):
+        objects = [str(name) for name in spec['object_names']]
     zones = _find_zones(text, known_zones)
     if not zones:
-        zones = [str(spec.get('zone') or spec.get('target_zone') or known_zones[0])]
+        zones = [known_zones[0]]
+    if spec.get('zone') is not None or spec.get('target_zone') is not None:
+        zones = [str(spec.get('zone') or spec.get('target_zone'))]
     while len(zones) < len(objects):
         zones.append(zones[-1] if zones else known_zones[0])
 
@@ -324,9 +334,9 @@ def _template_diagnose(obj: str, zone: str, retries: int) -> str:
 def diagnose(error_name):
     if error_name == 'ERR_GRASP_FAILED':
         return 'grasp: object probably moved, re-observe before retry'
-    if error_name == 'ERR_OBJECT_UNKNOWN':
+    elif error_name == 'ERR_OBJECT_UNKNOWN':
         return 'perception: object missing from world view, refresh'
-    if error_name == 'ERR_MOTION_FAILED':
+    elif error_name == 'ERR_MOTION_FAILED':
         return 'control: motion failed, stop retrying'
     return 'unclassified failure: ' + error_name
 
@@ -453,7 +463,7 @@ def author_task(task_text: str, world: Any, mode: str = TEMPLATE,
                                        zones=task.zones))
     endpoint = _endpoint()
     if not endpoint:
-        return _fallback(task, 'FLEXCELL_LLM_ENDPOINT is not set')
+        return _remember(_fallback(task, 'FLEXCELL_LLM_ENDPOINT is not set'))
     try:
         timeout_s = float((spec or {}).get('llm_timeout_s',
                                           os.environ.get('FLEXCELL_LLM_TIMEOUT_S', 20)))
