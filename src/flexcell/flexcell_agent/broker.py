@@ -19,6 +19,7 @@ admit()/verify() (including test/fake_safety.py) satisfies the contract.
 
 from __future__ import annotations
 
+import inspect
 import math
 import time
 from abc import ABC, abstractmethod
@@ -110,6 +111,17 @@ def _unit_quat(quat: Sequence[float]) -> Tuple[float, float, float, float]:
     if norm <= 1e-9:
         return (0.0, 0.0, 0.0, 1.0)
     return (q[0] / norm, q[1] / norm, q[2] / norm, q[3] / norm)
+
+
+def _accepts_keyword(function: Any, name: str) -> bool:
+    """True when callable accepts keyword 'name' (tolerates **kwargs and C funcs)."""
+    try:
+        parameters = inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in parameters:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
 
 
 # ---------------------------------------------------------------------------
@@ -374,6 +386,9 @@ class Broker:
         self._last_world: Optional[WorldSnapshot] = None
         self._seq = 0
         self._last_record: Optional[CallRecord] = None
+        # SafetyLayer.verify() may accept target_pose (its extension of the
+        # frozen signature, needed for pose_reached). Detect instead of assume.
+        self._verify_target_pose = _accepts_keyword(self.safety.verify, 'target_pose')
 
     @property
     def last_record(self) -> Optional[CallRecord]:
@@ -575,16 +590,27 @@ class Broker:
         # 6. Postconditions: safety judges ground truth, not the skill's claim.
         verification: List[Dict[str, object]] = []
         verified = True
+        # Tolerance ownership: with a zone the layout's zone tolerance applies;
+        # without one pass None so the safety layer uses its own layout values.
         tolerance = (self.layout.tolerance_for(str(zone))
-                     if zone is not None else self.layout.tolerance_m)
+                     if zone is not None else None)
+        target_pose = None
+        if spec.name == 'move_ee':
+            target_pose = [float(resolved[k]) for k in
+                           ('x', 'y', 'z', 'qx', 'qy', 'qz', 'qw')]
+        elif zone is not None:
+            target_pose = list(self.layout.zone(str(zone)).pose)
         for postcondition in spec.postconditions:
+            kwargs: Dict[str, object] = {
+                'object_name': (str(resolved.get('object_name') or '') or None),
+                'zone': (str(zone) if zone is not None else None),
+                'world_before': world_before, 'world_after': world_after,
+                'tolerance_m': tolerance,
+            }
+            if target_pose is not None and self._verify_target_pose:
+                kwargs['target_pose'] = target_pose
             try:
-                outcome = self.safety.verify(
-                    postcondition,
-                    object_name=str(resolved.get('object_name', '') or ''),
-                    zone=(str(zone) if zone is not None else None),
-                    world_before=world_before, world_after=world_after,
-                    tolerance_m=float(tolerance))
+                outcome = self.safety.verify(postcondition, **kwargs)
                 item = _verification_dict(outcome)
             except Exception as exc:
                 verified = False

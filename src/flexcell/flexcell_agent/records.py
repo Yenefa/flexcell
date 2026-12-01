@@ -99,6 +99,41 @@ class CallRecord:
     adapter: str = ''
 
     @property
+    def ok(self) -> bool:
+        """True only when the call executed and its postconditions verified."""
+        return self.status == 'EXECUTED'
+
+    @property
+    def safety_code(self) -> str:
+        """The safety layer's verdict code for this call (OK / REJECT_...)."""
+        return self.verdict_code
+
+    @property
+    def checks_failed(self) -> Tuple[str, ...]:
+        return tuple(str(c.get('name', '')) for c in self.checks
+                     if isinstance(c, Mapping) and not c.get('passed', True))
+
+    @property
+    def postcondition(self) -> str:
+        return ', '.join(self.postconditions)
+
+    @property
+    def verified_postcondition(self) -> str:
+        """First postcondition that safety verified (empty when none did)."""
+        for item in self.verification:
+            if item.get('verified'):
+                return str(item.get('postcondition', ''))
+        return '' if not self.verified else self.postcondition
+
+    @property
+    def unverified_postcondition(self) -> str:
+        """First postcondition safety refused to verify (empty when all did)."""
+        for item in self.verification:
+            if not item.get('verified'):
+                return str(item.get('postcondition', ''))
+        return ''
+
+    @property
     def states(self) -> Tuple[str, ...]:
         """Which of ACCEPTED/EXECUTED/VERIFIED this call reached, in order."""
         reached: List[str] = []

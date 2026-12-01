@@ -447,9 +447,10 @@ def author_task(task_text: str, world: Any, mode: str = TEMPLATE,
     task = _parse_task(task_text, world, spec)
     if mode == TEMPLATE:
         source, kind = _template(task)
-        return ProgramSource(source, author=TEMPLATE, task_kind=kind,
-                             notes=['deterministic template'], task_text=task.text,
-                             objects=task.objects, zones=task.zones)
+        return _remember(ProgramSource(source, author=TEMPLATE, task_kind=kind,
+                                       notes=['deterministic template'],
+                                       task_text=task.text, objects=task.objects,
+                                       zones=task.zones))
     endpoint = _endpoint()
     if not endpoint:
         return _fallback(task, 'FLEXCELL_LLM_ENDPOINT is not set')
@@ -463,11 +464,18 @@ def author_task(task_text: str, world: Any, mode: str = TEMPLATE,
     error = ''
     for attempt in range(2):  # one call, then at most one retry
         try:
-            return _llm_source(task, endpoint, timeout_s=timeout_s, model=model,
-                               previous_error=error)
+            return _remember(_llm_source(task, endpoint, timeout_s=timeout_s,
+                                         model=model, previous_error=error))
         except Exception as exc:
             error = '%s: %s' % (type(exc).__name__, exc)
-    return _fallback(task, 'LLM unavailable after one retry: ' + error)
+    return _remember(_fallback(task, 'LLM unavailable after one retry: ' + error))
+
+
+def _remember(source: ProgramSource) -> ProgramSource:
+    """Expose the mode used on the function itself (driver reads it)."""
+    author_task.last_mode = source.author
+    author_task.last_source = source
+    return source
 
 
 def _fallback(task: _Task, reason: str) -> ProgramSource:

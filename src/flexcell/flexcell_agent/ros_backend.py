@@ -27,7 +27,9 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, Mapping, Optional, Tuple
 
-from flexcell_safety.model import ActionRequest, ObjectState, WorldSnapshot
+from flexcell_safety.model import (
+    ActionRequest, ObjectState, RobotSnapshot, WorldSnapshot,
+)
 
 from .broker import BackendResult, SkillBackend
 from .capabilities import ERR_BROKER_TIMEOUT, CapabilitySpec, jsonable
@@ -61,7 +63,11 @@ def pose_dict(value) -> Optional[Dict[str, float]]:
 class RosBackend(SkillBackend):
     """Action client adapter; all ROS imports happen on first execute()."""
 
-    backend_name = 'ros'
+    #: Lead's in-place edit: the safety layer reads the backend kind from the
+    #: request; this adapter drives the simulated stack, so it must report 'sim'.
+    #: The adapter identity is kept separately for the evidence record.
+    backend_name = 'sim'
+    adapter_name = 'ros'
     hardware = False
 
     def __init__(self, node_name: str = 'flexcell_evo_client', *,
@@ -69,6 +75,8 @@ class RosBackend(SkillBackend):
                  server_timeout_s: float = 5.0, spin_s: float = 0.05,
                  resample_world: bool = True,
                  resample_timeout_s: float = 15.0,
+                 world_ttl_s: float = 1.0,
+                 snapshot_timeout_s: float = 10.0,
                  layout: Optional[Layout] = None):
         self.node_name = node_name
         self.namespace = namespace
@@ -77,6 +85,8 @@ class RosBackend(SkillBackend):
         self.spin_s = float(spin_s)
         self.resample_world = bool(resample_world)
         self.resample_timeout_s = float(resample_timeout_s)
+        self.world_ttl_s = float(world_ttl_s)
+        self.snapshot_timeout_s = float(snapshot_timeout_s)
         self.layout = layout or load_layout()
         self._rclpy = None
         self._node = None
@@ -85,24 +95,31 @@ class RosBackend(SkillBackend):
         self._last_world: Optional[WorldSnapshot] = None
         self._last_world_wall_s: float = 0.0
         self.last_result_data: Dict[str, object] = {}
+        self.last_error: str = ''
         self.samples: int = 0
+        self._warned_s: float = 0.0
 
     # -- lifecycle -------------------------------------------------------
     def _ensure_node(self):
         if self._node is not None:
             return self._node
         try:
-            import rclpy  # deliberately lazy; plain Python imports stay clean
+            # Import both symbols locally: 'import rclpy' alone does not
+            # guarantee the rclpy.node submodule attribute exists, and this
+            # must work in any process order (driver inits rclpy before us).
+            import rclpy
+            from rclpy.node import Node
         except ImportError as exc:
             raise RuntimeError(
                 'RosBackend needs a sourced ROS 2 environment: '
                 'source /opt/ros/jazzy/setup.bash before running the driver'
             ) from exc
         self._rclpy = rclpy
+        self._node_class = Node
         if not rclpy.ok():
             rclpy.init(args=None)
             self._owns_context = True
-        self._node = rclpy.node.Node(self.node_name)
+        self._node = Node(self.node_name)
         return self._node
 
     def close(self) -> None:
@@ -129,8 +146,48 @@ class RosBackend(SkillBackend):
         self.close()
 
     def snapshot(self) -> Optional[WorldSnapshot]:
-        """The freshest ground-truth sample this adapter has obtained."""
-        return self._last_world
+        """Ground truth for the broker's admit()/verify() checks.
+
+        The broker asks for a snapshot before admitting every call, so this
+        method must be able to *produce* one: on the first call (or when the
+        cached sample is older than world_ttl_s) it sends an /observe goal and
+        caches the WorldState. Without this the first observe capability would
+        deadlock against the safety layer's freshness/sim_only checks, which
+        correctly refuse to admit anything without a world snapshot.
+        """
+        fresh = (self._last_world is not None
+                 and (time.monotonic() - self._last_world_wall_s) <= self.world_ttl_s)
+        if fresh:
+            return self._last_world
+        try:
+            self._ensure_node()
+        except Exception as exc:
+            self._report('snapshot: cannot create a ROS node: %s: %s'
+                         % (type(exc).__name__, exc))
+            return self._last_world
+        sample = self._sample_world(self.snapshot_timeout_s)
+        if sample is None:
+            self._report('snapshot: /observe produced no WorldState')
+        return sample if sample is not None else self._last_world
+
+    def _report(self, message: str) -> None:
+        """Surface a data-source failure on stderr (rate limited, never silent).
+
+        The broker must fail closed (returning None is the safe answer), but a
+        silent None is what makes an integration failure invisible, so say it
+        out loud once every few seconds.
+        """
+        self.last_error = message
+        now = time.monotonic()
+        if now - self._warned_s < 5.0:
+            return
+        self._warned_s = now
+        try:
+            import sys
+            sys.stderr.write('[RosBackend] ' + message + chr(10))
+            sys.stderr.flush()
+        except Exception:
+            pass
 
     def _now_s(self) -> float:
         try:
@@ -148,9 +205,11 @@ class RosBackend(SkillBackend):
                     VerifyObject=VerifyObject, MoveToPose=MoveToPose)
 
     def _client(self, action_type, topic: str):
+        """An rclpy ActionClient (create_client() would build a SERVICE client)."""
         if topic in self._clients:
             return self._clients[topic]
-        client = self._node.create_client(action_type, topic)
+        from rclpy.action import ActionClient  # lazy, like every ROS import
+        client = ActionClient(self._node, action_type, topic)
         self._clients[topic] = client
         return client
 
@@ -242,7 +301,9 @@ class RosBackend(SkillBackend):
                       float(pose.get('z', 0.0)), float(pose.get('qx', 0.0)),
                       float(pose.get('qy', 0.0)), float(pose.get('qz', 0.0)),
                       float(pose.get('qw', 1.0)))
-            raw_size = getattr(item, 'size', None) or (0.035, 0.035, 0.035)
+            raw_size = getattr(item, 'size', None)
+            if raw_size is None or len(raw_size) == 0:  # float64[3] is a numpy array
+                raw_size = (0.035, 0.035, 0.035)
             size = tuple(float(v) for v in list(raw_size)[:3])
             objects[name] = ObjectState(
                 name=name, pose=values, size=size,
@@ -256,25 +317,56 @@ class RosBackend(SkillBackend):
         age_s = self._age_of(message)
         self._last_world_wall_s = time.monotonic()
         return WorldSnapshot(revision=int(getattr(message, 'revision', 0) or 0),
-                             age_s=age_s, objects=objects, robot=None,
+                             age_s=age_s, objects=objects,
+                             robot=self._robot_from_message(
+                                 getattr(message, 'robot', None)),
                              carry_object=carry_object,
                              source=str(getattr(message, 'source',
                                                 'ROS_WORLD_STATE') or 'ROS_WORLD_STATE'))
 
+    @staticmethod
+    def _robot_from_message(summary) -> Optional[RobotSnapshot]:
+        """RobotStateSummary -> frozen RobotSnapshot (joint limits need it)."""
+        if summary is None:
+            return None
+        ee = pose_dict(getattr(summary, 'ee_pose', None)) or {}
+        ee_pose = (float(ee.get('x', 0.0)), float(ee.get('y', 0.0)),
+                   float(ee.get('z', 0.0)), float(ee.get('qx', 0.0)),
+                   float(ee.get('qy', 0.0)), float(ee.get('qz', 0.0)),
+                   float(ee.get('qw', 1.0)))
+        names = tuple(str(n) for n in (getattr(summary, 'joint_names', ()) or ()))
+        positions = tuple(float(v) for v in (getattr(summary, 'positions', ()) or ()))
+        return RobotSnapshot(
+            joint_names=names, positions=positions, ee_pose=ee_pose,
+            ee_frame=str(getattr(summary, 'ee_frame', 'link5') or 'link5'),
+            gripper_position=float(getattr(summary, 'gripper_position', 0.0) or 0.0),
+            has_gripper_state=bool(getattr(summary, 'has_gripper_state', False)))
+
     def _age_of(self, message) -> float:
-        """Age of the sample: header.stamp if present, else pose_age_s, else 0."""
+        """How old this sample is, in seconds, without trusting a foreign clock.
+
+        The Observe result carries a header stamp in SIMULATION time (Gazebo
+        /clock) while this node may run on system time, so a raw subtraction
+        can invent an age of years and make the safety layer reject a perfectly
+        fresh snapshot. Strategy: take the largest per-object pose_age_s (the
+        perception delay the server itself reports) and only add a
+        header-stamp difference when the two clocks plausibly agree. Anything
+        suspicious is ignored rather than reported as ancient.
+        """
+        ages = [float(getattr(item, 'pose_age_s', 0.0) or 0.0)
+                for item in (getattr(message, 'objects', ()) or ())]
+        age = max(ages) if ages else 0.0
         header = getattr(message, 'header', None)
         stamp = getattr(header, 'stamp', None)
         if stamp is not None:
             try:
                 stamp_s = float(stamp.sec) + float(stamp.nanosec) * 1e-9
-                if stamp_s > 0.0:
-                    return max(0.0, self._now_s() - stamp_s)
+                delta = self._now_s() - stamp_s
+                if 0.0 <= delta < 60.0:
+                    age = max(age, delta)
             except Exception:
                 pass
-        ages = [float(getattr(item, 'pose_age_s', 0.0) or 0.0)
-                for item in (getattr(message, 'objects', ()) or ())]
-        return max(ages) if ages else 0.0
+        return max(0.0, age)
 
     def _sample_world(self, timeout_s: float) -> Optional[WorldSnapshot]:
         """Ask Observe for a fresh ground-truth sample after a world change."""
@@ -286,9 +378,12 @@ class RosBackend(SkillBackend):
                     setattr(goal, key, value)
             ok, result, detail = self._send_goal(
                 action_type, self.namespace + '/observe', goal, timeout_s)
-        except Exception:
+        except Exception as exc:
+            self._report('sample: /observe raised %s: %s'
+                         % (type(exc).__name__, exc))
             return None
         if not ok or result is None:
+            self._report('sample: /observe failed: %s' % (detail or 'unknown'))
             return None
         world = self._world_from_message(getattr(result, 'world_state', None))
         if world is not None:
