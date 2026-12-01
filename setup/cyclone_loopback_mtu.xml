@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Local workcell: DDS confined to loopback (docker/tailscale/eth1 adapters in
+     this WSL would otherwise join discovery and fragment). 1400B keeps every
+     message under the smallest path MTU seen on this host (tailscale 1280 is
+     excluded by pinning lo). -->
+<CycloneDDS xmlns="https://cdds.io/config">
+  <Domain id="any">
+    <General>
+      <Interfaces><NetworkInterface name="lo"/></Interfaces>
+      <MaxMessageSize>1400B</MaxMessageSize>
+      <FragmentSize>1200B</FragmentSize>
+    </General>
+  </Domain>
+</CycloneDDS>

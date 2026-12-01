@@ -1,0 +1,295 @@
+{
+  "schema_version": 1,
+  "frame": "world",
+  "frame_notes": "All positions are metres in the world frame (gz world 'empty'), angles radians, time seconds. The robot base is bolted at the world origin: world -> link1 via the fixed joint 'world_fixed' (open_manipulator_x.urdf:8-12).",
+  "workspace_box": {
+    "x": [
+      -0.05,
+      0.45
+    ],
+    "y": [
+      -0.35,
+      0.35
+    ],
+    "z": [
+      0.005,
+      0.35
+    ],
+    "source": "Evolution task brief 2026-12-01 (declared acceptance envelope). Cross-checks: move_to_pose.yaml:40-41 declares the skill-level box workspace_min [-0.45,-0.45,-0.15] / workspace_max [0.45,0.45,0.75]; this box is a strict subset of it. Measured OMX reach from the URDF chain (origins 0.012 + 0.1302 + 0.124 + 0.126 m, open_manipulator_x.urdf:38,68,98,128,219) is 0.392 m in x/y, so x/y maxima are permission bounds rather than reachable bounds - IK reachability stays MoveToPose's job (ERR_IK_UNREACHABLE). z floor 0.005 keeps the tool centre above the ground/table plane at z=0 (flexcell_world.sdf:20-68).",
+    "evidence": [
+      "docs/evolution/ARCHITECTURE.md:138 check 1 requires the target EE position inside this box",
+      "src/flexcell/flexcell_skills/config/move_to_pose.yaml:40-41 workspace_min/max = [-0.45,-0.45,-0.15]/[0.45,0.45,0.75]",
+      "src/open_manipulator/open_manipulator_description/urdf/open_manipulator_x/open_manipulator_x.urdf:38,68,98,128,219 link origins give 0.392 m planar reach",
+      "worlds/flexcell_world.sdf:20-68 ground plane at z=0 is the working surface"
+    ]
+  },
+  "zones": {
+    "zone_1": {
+      "x": 0.12,
+      "y": -0.15,
+      "place_z": 0.0175,
+      "marker_z": 0.001,
+      "radius": 0.06,
+      "source": "worlds/flexcell_world.sdf:133-142 model 'zone_1' pose 0.120000 -0.150000 0.001, cylinder radius 0.06 (line 138); src/flexcell/flexcell_skills/config/week1.yaml:14-17 zone_zone_1_x/y/z/radius; observe_server.py:90 default radius 0.06.",
+      "notes": "marker_z is the SDF visual plate centre (0.001). place_z is the place height the skills actually use for zone_zone_1_z (week1.yaml:16, task_fsm_server.py:135) = box centre resting on the surface = 0.0175 (half of the 0.035 box). The SDF marker has no collision element (lines 136-141), so it is not a collision obstacle."
+    },
+    "zone_2": {
+      "x": 0.25,
+      "y": 0.05,
+      "place_z": 0.0175,
+      "marker_z": 0.001,
+      "radius": 0.06,
+      "source": "worlds/flexcell_world.sdf:144-153 model 'zone_2' pose 0.250000 0.050000 0.001, cylinder radius 0.06 (line 149); src/flexcell/flexcell_skills/config/week1.yaml:18-21; observe_server.py:90 default radius 0.06.",
+      "notes": "Same marker/place-height split as zone_1."
+    }
+  },
+  "obstacles": [
+    {
+      "name": "ground_plane",
+      "kind": "table",
+      "aabb": {
+        "min": [
+          -1,
+          -1,
+          -0.5
+        ],
+        "max": [
+          1,
+          1,
+          0
+        ]
+      },
+      "collides": true,
+      "source": "worlds/flexcell_world.sdf:20-68 model 'ground_plane', static, plane 100x100 at pose 0 0 0 (line 51). The workcell has no separate table model: this plane IS the table surface, so its AABB is clipped to +-1 m around the base and z in [-0.5, 0]."
+    },
+    {
+      "name": "robot_base",
+      "kind": "robot",
+      "aabb": {
+        "min": [
+          -0.02325,
+          -0.01425,
+          0
+        ],
+        "max": [
+          0.02325,
+          0.01425,
+          0.0404
+        ]
+      },
+      "collides": true,
+      "source": "Measured from the link1 collision mesh, not estimated: open_manipulator_description/meshes/open_manipulator_x/link1.stl (21376 binary-STL triangles) bounding box scaled by 0.001 as declared in open_manipulator_x.urdf:17,26."
+    },
+    {
+      "name": "target_box_a",
+      "kind": "object",
+      "aabb": {
+        "min": [
+          0.2025,
+          -0.0175,
+          0
+        ],
+        "max": [
+          0.2375,
+          0.0175,
+          0.035
+        ]
+      },
+      "collides": true,
+      "source": "worlds/flexcell_world.sdf:97-113 model 'target_box_a' pose 0.220000 0.000000 0.0175 (line 98), box size 0.035 0.035 0.035 (line 105); half size 0.0175 gives the AABB. The pick check excludes the object it is aiming at."
+    },
+    {
+      "name": "target_box_b",
+      "kind": "object",
+      "aabb": {
+        "min": [
+          0.1825,
+          -0.1975,
+          0
+        ],
+        "max": [
+          0.2175,
+          -0.1625,
+          0.035
+        ]
+      },
+      "collides": true,
+      "source": "worlds/flexcell_world.sdf:115-131 model 'target_box_b' pose 0.200000 -0.180000 0.0175 (line 116), box size 0.035 0.035 0.035 (line 123)."
+    },
+    {
+      "name": "zone_1_marker",
+      "kind": "zone_marker",
+      "aabb": {
+        "min": [
+          0.06,
+          -0.21,
+          0
+        ],
+        "max": [
+          0.18,
+          -0.09,
+          0.002
+        ]
+      },
+      "collides": false,
+      "source": "worlds/flexcell_world.sdf:133-142: cylinder radius 0.06 length 0.002, visual only (no <collision> element), so it is listed for the layout but skipped by the collision check."
+    },
+    {
+      "name": "zone_2_marker",
+      "kind": "zone_marker",
+      "aabb": {
+        "min": [
+          0.19,
+          -0.01,
+          0
+        ],
+        "max": [
+          0.31,
+          0.11,
+          0.002
+        ]
+      },
+      "collides": false,
+      "source": "worlds/flexcell_world.sdf:144-153: cylinder radius 0.06 length 0.002, visual only."
+    }
+  ],
+  "objects": {
+    "target_box_a": {
+      "size": [
+        0.035,
+        0.035,
+        0.035
+      ],
+      "rest_z": 0.0175,
+      "initial_position": [
+        0.22,
+        0,
+        0.0175
+      ],
+      "source": "worlds/flexcell_world.sdf:97-113 (pose line 98, size line 105); src/flexcell/flexcell_skills/config/week1.yaml:5 object_target_box_a_size."
+    },
+    "target_box_b": {
+      "size": [
+        0.035,
+        0.035,
+        0.035
+      ],
+      "rest_z": 0.0175,
+      "initial_position": [
+        0.2,
+        -0.18,
+        0.0175
+      ],
+      "source": "worlds/flexcell_world.sdf:115-131 (pose line 116, size line 123); src/flexcell/flexcell_skills/config/week1.yaml:6."
+    }
+  },
+  "trajectory_targets": {
+    "pick_hover_m": 0.22,
+    "place_hover_m": 0.1,
+    "source": "src/flexcell/flexcell_skills/config/week1.yaml:33 pick_server approach_hover_m 0.22 and week1.yaml:56 place_server release_hover_m 0.10 - the pre-grasp / pre-release EE heights the skills ask MoveToPose for, so the safety layer validates the pose the robot is actually sent to, not the box centre."
+  },
+  "limits": {
+    "joints": {
+      "joint1": {
+        "type": "revolute",
+        "lower": -3.141592653589793,
+        "upper": 3.141592653589793,
+        "max_velocity": 4.8
+      },
+      "joint2": {
+        "type": "revolute",
+        "lower": -1.5,
+        "upper": 1.5,
+        "max_velocity": 4.8
+      },
+      "joint3": {
+        "type": "revolute",
+        "lower": -1.5,
+        "upper": 1.4,
+        "max_velocity": 4.8
+      },
+      "joint4": {
+        "type": "revolute",
+        "lower": -1.7,
+        "upper": 1.97,
+        "max_velocity": 4.8
+      },
+      "gripper_left_joint": {
+        "type": "prismatic",
+        "lower": -0.011,
+        "upper": 0.02,
+        "max_velocity": 4.8
+      },
+      "gripper_right_joint": {
+        "type": "prismatic",
+        "lower": -0.011,
+        "upper": 0.02,
+        "max_velocity": 4.8
+      }
+    },
+    "joint_source": "src/open_manipulator/open_manipulator_description/urdf/open_manipulator_x/open_manipulator_x.urdf:35-42 (joint1), 65-72 (joint2), 95-102 (joint3), 125-132 (joint4), 155-162 (gripper_left_joint), 185-192 (gripper_right_joint). The .urdf.xacro arm file carries the identical values at open_manipulator_x_arm.urdf.xacro:43,79,115,151,187,223; the gripper joints are mm-accurate prismatic ranges.",
+    "max_velocity_rad_s": 4.8,
+    "max_acceleration_rad_s2": 5,
+    "velocity_accel_source": "max_velocity 4.8 rad/s: URDF <limit velocity=\"4.8\"> (open_manipulator_x.urdf:40,70,100,130,160,190). max_acceleration 5.0 rad/s^2: the URDF declares no acceleration, so the only declared source is open_manipulator_moveit_config/config/open_manipulator_x/joint_limits.yaml:11-40 max_acceleration: 5.0. DISCREPANCY: that same file declares max_velocity: 5.0, looser than the URDF's 4.8; this layout adopts the stricter URDF value.",
+    "motion_profiles": {
+      "demo_veryslow": {
+        "velocity_scaling": 0.05,
+        "acceleration_scaling": 0.05
+      },
+      "demo_slow": {
+        "velocity_scaling": 0.2,
+        "acceleration_scaling": 0.2
+      },
+      "demo_default": {
+        "velocity_scaling": 0.5,
+        "acceleration_scaling": 0.5
+      }
+    },
+    "default_motion_profile": "demo_slow",
+    "motion_profile_source": "src/flexcell/flexcell_skills/config/move_to_pose.yaml:45-51. Scalings are MoveIt velocity/acceleration scaling factors in [0,1], not rad/s: the effective joint limit is scaling x 4.8 rad/s (velocity) and scaling x 5.0 rad/s^2 (acceleration)."
+  },
+  "max_world_age_s": 1,
+  "max_world_age_source": "src/flexcell/flexcell_skills/config/move_to_pose.yaml:29 joint_state_max_age_s: 1.0 (the age at which the skills already refuse to use a robot state) and flexcell_skills/common.py:243 sample_gz_pose default max_age_s=1.0. Tighter working value used by pick/place pose sampling: 0.5 s (pick_server.py:188, place_server.py:143) - recorded as tight_world_age_s for callers that want it.",
+  "tight_world_age_s": 0.5,
+  "max_calls_per_10s": 10,
+  "max_calls_source": "docs/evolution/ARCHITECTURE.md:178 RunLimits max_motion_calls=12 per wall_s=120 for one program; the burst guard 10 motion calls / 10 s is looser than that whole-run budget and exists only to stop a runaway loop (max_loop_iters=200) from issuing motion at loop speed.",
+  "deadline_bounds_ms": {
+    "min": 500,
+    "max": 60000,
+    "default": {
+      "observe": 0,
+      "pick": 30000,
+      "place": 30000,
+      "move_ee": 20000,
+      "verify_at": 0
+    },
+    "max_source": "src/flexcell/flexcell_skills/config/move_to_pose.yaml:20 max_deadline_ms: 60000 - the hard clamp the server already applies (move_to_pose_server.py:1022-1025).",
+    "default_source": "pick 30000 / place 30000: config/week1.yaml:44,64; move_ee 20000: config/move_to_pose.yaml:19; observe and verify_at take no deadline (Observe.action:3 max_age_s, VerifyObject.action:4-5).",
+    "min_source": "Policy of this layer: 0 means 'use the server default' (PickObject.action:5, MoveToPose.action:30), so any other value below 500 ms is treated as a malformed request rather than clamped. The servers have no lower clamp (move_to_pose_server.py:1022-1025 only clamps the upper bound), which is why the lower bound is declared here."
+  },
+  "collision": {
+    "ee_radius_m": 0.02,
+    "sample_step_m": 0.005,
+    "source": "ee_radius_m models the open gripper finger envelope: the finger joints sit at y=+-0.021 in link5 (open_manipulator_x.urdf:158,188) and the fingers are thin, so a 0.02 m sphere around the tool centre is the collision proxy. It is deliberately smaller than the palm half-width measured from link5.stl (y=+-0.0643) because the palm faces up while hovering; a palm-sized radius would reject every grasp above the table. sample_step_m 0.005 = the gz physics step (flexcell_world.sdf:4), so the discrete sweep cannot skip an obstacle thinner than one simulation tick."
+  },
+  "verification": {
+    "world_fresh": {
+      "max_age_s": 1
+    },
+    "object_carried": {
+      "min_follow_m": 0.03
+    },
+    "object_released": {
+      "min_gap_growth_m": 0.06
+    },
+    "object_at_zone": {
+      "tolerance_m": 0.06
+    },
+    "pose_reached": {
+      "tolerance_m": 0.02
+    },
+    "move_epsilon_m": 0.002,
+    "source": "world_fresh: same 1.0 s bound as max_world_age_s. object_carried min_follow_m 0.03: src/flexcell/flexcell_skills/flexcell_skills/pick_server.py:83 box_follow_min_m: 0.03 and its guard at 649-662 'box did not follow the lift'. object_released min_gap_growth_m 0.06: place retreat_m is 0.10 (config/week1.yaml:61) and release must end with the box left behind by at least the place tolerance 0.06. object_at_zone tolerance_m 0.06: place_tolerance_m (config/week1.yaml:59; task_fsm_server.py:97 default_place_tolerance_m) and the zone radius 0.06 from observe_server.py:90. pose_reached tolerance_m 0.02: config/move_to_pose.yaml:32 position_tolerance_m 0.02, the tolerance MoveToPose uses for its own measured check. move_epsilon_m 0.002: config/week1.yaml:7 move_epsilon_m (the distance at which Observe bumps the world revision).",
+    "notes": "verify() uses tolerance_m from the caller when it is given and the value here otherwise. The numbers are the ones the existing skills already use; nothing was loosened for this layer."
+  }
+}

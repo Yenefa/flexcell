@@ -1,0 +1,60 @@
+# EVOLUTION LOG — EvoBot 本轮演化日志（2026-12-01）
+
+> 循环：Audit → Hypothesis → Implementation → Test → Evidence → Review → Commit。
+> 每条记录：时间 / 假设 / 动作 / 结果 / 判断。失败也记录，不删。
+
+---
+
+## R0 — 环境审计与基线（16:32 – 17:15）
+
+**H0**：仓库处于"可运行"状态，只需重跑测试即可建立基线。
+**结果：证伪**。首次 `setup/flexcell start` 直接失败。
+
+- A0.1 观察：`START FAILED: gz world not ready`；`gz model --list` 超时；`controller_manager` 反复等 `/robot_description`。
+- A0.2 诊断：写 rclpy pub/sub 探针跑 4 组 DDS 配置矩阵（见 BASELINE_AUDIT §3.2）。
+  **根因**：`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` 会让 `rmw_cyclonedds_cpp` 用自己的配置覆盖 `CYCLONEDDS_URI`，
+  丢掉 1400B MTU 上限；本机现有多张网卡（docker/br-*/veth/tailscale）导致分片路径失败，`/robot_description` 到不了 `controller_manager`。
+- A0.3 修复：`setup/cyclone_loopback_mtu.xml`（固定 lo + MTU）+ `GZ_IP=127.0.0.1`，去掉 discovery-range 变量。
+- A0.4 结果：`START OK`，19/19 健康检查，21 s。
+
+**判据**：修复不是猜的 —— 矩阵里 26/0/27/32 四个数字可复现（BASELINE_AUDIT §3.2）。
+
+- A0.5 基线实测：功能窗口 GATE ALL PASS；重复窗口 **4/5 成功**，落点 3.40–13.57 mm，单任务 ~28 s。
+- A0.6 结构发现：仓库被切成 20 个 worktree；研究进度最新的 `autonomous/flexcell-remediation`(8fbc715e) 从未合并进可运行工作区。
+  → 派 prior-art-auditor 专门审计，结论见 `PRIOR_ART_AUDIT.md`。
+- A0.7 术语核对：任务书的 "Level B / Level C / W5-E2d" 在本仓库 0 命中（属另一条研究线），本审计不使用它们。
+
+---
+
+## R1 — 架构契约先冻结，再并行（17:00）
+
+**H1**：三个人同时改代码而不冻结接口，会产生不可集成的碎片。
+**动作**：先写 `docs/evolution/ARCHITECTURE.md`（分层 + 不变量 I1–I5 + 冻结签名）与 `flexcell_safety/model.py`（共享数据模型），再分派写作用域：
+`flexcell_agent/`（runtime-engineer）、`flexcell_safety/`（safety-verifier）、`scripts/evo/`（benchmark-runner）、`flexcell_evolution/`（Lead）。
+**结果**：并行 5 小时后无文件冲突（写作用域不重叠）。
+
+**H1b**：外部调研（research-analyst）会给"不要做 LLM 直跑 Python"的建议。
+**结果：成立且有用**。RestrictedPython 官方措辞是 trusted environment，不是安全边界。
+→ 决定把程序执行定义为**能力边界**（子进程无 import、能力走 RPC、父进程裁决），并在所有文档里拒绝把它说成"安全沙箱"。
+
+---
+
+## R2 — 自演化闭环（Lead，18:00 – 18:40）
+
+**H2**：诊断必须由**证据字段**驱动，而不是由程序自报的文字驱动；否则 recovery 会修错东西。
+**动作**：`flexcell_evolution/{episode,diagnose,propose,retain,loop}.py`，
+诊断把失败映射到 10 个阶段（authoring/safety/perception/planning/control/execution/verification/communication/budget/unknown），
+修复只改**任务 spec**（不改安全阈值、不改验证容差），并用 `never_loosen_safety` 硬约束堵死"用放宽安全换成功率"这条路。
+
+**测试**：18 个单测，首轮 3 红：
+1. 程序级 TIMEOUT 且无失败调用 → 被误判成 verification 阶段（应为 budget）；
+2. `max_calls` 夹紧只作用于 patch 的键，spec 里已有的超大值原样存活；
+3. `register_candidate` 计算了 version 却没写进记录；`latest()` 在"同版本状态迁移"下取错行。
+**修复后**：`18 passed`。
+**判断**：这三个都是"测试先发现"的真实缺陷，不是凑数 —— 尤其 (2) 会让"预算上限"这个安全约束失效。
+
+---
+
+## R3 — 待续
+
+（后续轮次在本文件追加：集成真仿真运行、A/B/C 对照、安全审计、最终结论。）
