@@ -283,6 +283,11 @@ class SafetyLayer:
                             self.cfg['verification']['object_carried']['min_follow_m'],
                             'object_carried.min_follow_m')
                         required = max(follow, tolerance)
+                        gap_after = None
+                        ee_after = None
+                        if world_after.robot is not None:
+                            ee_after = list(world_after.robot.ee_position)
+                            gap_after = math.dist(tuple(ee_after), pos_after)
                         measured.update({
                             'object_name': object_name,
                             'position_before_m': list(pos_before),
@@ -290,6 +295,8 @@ class SafetyLayer:
                             'position_error_m': displacement,
                             'object_rise_m': rise,
                             'ee_rise_m': ee_rise,
+                            'ee_position_after_m': ee_after,
+                            'ee_object_gap_after_m': gap_after,
                             'min_follow_m': required,
                         })
                         if math.isfinite(rise) and rise >= required:

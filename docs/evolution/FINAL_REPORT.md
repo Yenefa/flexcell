@@ -1,70 +1,94 @@
-# FINAL REPORT — EvoBot 本轮演化（2026-12-01）
+# FINAL REPORT — EvoBot Round II（2026-12-02）
 
-## 0. 判定：**CONDITIONAL GO**
+> 本轮不新增架构，只修证据有效性、接真实 LLM、做真实注入恢复与最小配对实验。
+> 依据：`artifacts/round2/FINAL_SUMMARY.json`（REAL_WINDOW, seed=21, trials=5, git 571e022）、`docs/evolution/ROUND2_EXPERIMENT_DATA.md`、`ROUND2_AUDIT_LEDGER.md`、`ROUND2_FROZEN_PROTOCOL.md`。
 
-| 验收条件 | 状态 |
+## 0. 判定：CONDITIONAL GO（比第一轮更硬，但仍不是完整自演化）
+
+| 验收项 | 状态 |
 | --- | --- |
-| 原有关键功能没有未经解释的回归 | ✅ 功能窗口 GATE ALL PASS；重复窗口 4/5（与历史 E-021 FSM 19/20 同量级） |
-| Agent 可动态生成并执行带控制流的任务程序 | ⚠️ **生成 + 沙箱执行 + 能力路由已实现并有单测**；真仿真端到端**未打通** |
-| 未授权/危险动作可被独立安全层拦截 | ✅ 已实现并实测（含 fail-closed） |
-| 至少一种真实注入故障的自主诊断与恢复 | ❌ **未达成**（端到端未打通，不能声称） |
-| 恢复结果通过独立验证 | ❌ 同上 |
-| 基线 vs 新架构的真实仿真对照 | ❌ 只有基线，没有对照 |
-| 实验可复现 | ✅ 基线可复现（命令与证据路径给全） |
-| Mock 与限制已披露 | ✅ |
+| 1. 修正后的 T1-C 非平凡目标执行 | ✅ 初始距离 **180.278 mm**，preflight VALID，独立验证通过 |
+| 2. 真实 LLM 生成程序 + Gazebo 执行 | ✅ 32 次真实调用 / 126,517 tokens / 42 个程序 hash；T1-C、T3-C 由 LLM 程序完成 |
+| 3. 真实注入故障诊断-修复-重执行-独立验证 | ✅ T3-C 5/5；T3-A（FSM）0/5 |
+| 4. A/B/C 小样本配对原始数据 | ✅ 55 格（含 7 格 INVALID_INFRA 与 5 格 A 不可表达），原始行保留 |
+| 5. 独立验证器负向测试 | ✅ T4 B/C 10/10 `NEGATIVE_CONTROL_REJECTED`（自报成功、独立判否） |
+| 6. 普通重试 vs 自演化证据区分 | ⚠️ 部分：T3-C 归类 `llm_new_strategy,predefined_retry`，可区分但未做单变量消融 |
+| 7. 与最新提交一致的报告 | ✅ 本文件 + 三份旧报告已加状态更正 |
 
-**为什么是 CONDITIONAL GO 而不是 NO-GO**：三层核心资产（带独立安全层的程序运行时、自演化闭环、基准与指标框架）
-已经落地并可单测验证，缺口是一个**明确的、已定位的、单点的**接口 bug（`RosBackend.snapshot()` 返回 None），
-不是架构性失败。**为什么不是 GO**：没有一次真实仿真跑通新架构，因此不能声称任何能力提升。
+**不宣布完整自演化**：P4 复用无收益，T2 链式 B/C 因冻结 preflight 拒绝而 PENDING，普通重试与演化策略未做单变量隔离。
 
-## 1. 已经实现什么（有代码 + 单测）
+## 1. P0 证据链修复（外部审计 6 项）
 
-| 层 | 交付 | 验证 |
+| 审计项 | 修复 | 证据 |
 | --- | --- | --- |
-| L4 程序运行时 | `flexcell_agent/{sandbox,worker,runtime,capabilities,records}.py` | 子进程执行、受限 Python 子集、能力 RPC、资源限额 |
-| L3 能力 broker | `flexcell_agent/broker.py`（28 KB） | 注册表校验 → admit → dispatch → verify → 四态记录 |
-| L2 独立安全/验证 | `flexcell_safety/{model,checks,layer,layout,audit,ros_adapter}.py` | 9 项检查、fail-closed、ground-truth 复核 |
-| L5 程序生成 | `flexcell_agent/author.py` | 4 类任务模板，模板体含真控制流（重试/分支/状态） |
-| 自演化闭环 | `flexcell_evolution/{episode,diagnose,propose,retain,loop}.py` | **18/18 单测**，含 3 个测试先发现的真实缺陷修复 |
-| 基准框架 | `scripts/evo/{tasks,inject,metrics,runner,ablation}.py` | 12 类任务、10 指标、Wilson/McNemar、dry-run 7 项全绿 |
-| 集成驱动 | `scripts/evo_lead/live_program_run.py` | 已在在线栈跑通到安全层 |
+| ① T1-C 起点距目标仅 11.452 mm | 驱动强制 reset + preflight：`object_at_frozen_initial_pose ≤10 mm`、`target_not_already_satisfied >0.060`、`object_outside_zone_body ≥0.08475`、`non_trivial_margin ≥0.120`、`reset_verified`（skip 不再放行）、`world_fresh`；不满足 → `INVALID_INFRA`，退出码 2，不计成功 | T1 新定义 d0=180.278 mm；`INVALID_INFRA` A0/B4/C3 |
+| ② author_mode=template / llm_calls=0 | 真实 LLM author（`flexcell_agent.llm_author`），provenance 含 model/prompt hash/program hash/calls/tokens；失败不回退模板 | 32 calls、126,517 tokens、42 hashes；T1-C `author_mode=llm` |
+| ③ object_carried 68.75 mm vs EE −8.83 mm | 逐调用 `verification.measured` 现记录 `object_rise_m/ee_rise_m/ee_object_gap_after_m`；判据仍是物体抬升 ≥30 mm（pick_server 同源）。EE 起测点是悬停高度，先下降再抬升，负值不构成矛盾；本轮 T1 实测 rise 48.69 mm / ee_rise 95.87 mm | `T1v2` episode verification |
+| ④ 顶层 verified_postconditions 为空 | CallRecord 增加 postconditions/verification；episode 顶层由逐调用裁决汇总 | T1v2/T1llm2/T3c 均非空 |
+| ⑤ 三份报告状态不一致 | 加状态更正、改 n=12 落点统计、删除跨 fingerprint“同量级” | 本文件 §7 |
+| ⑥ 14.048 s vs ~28 s 不可比 | 报告不再做跨任务时间对比；仅报同任务、同臂的 elapsed | 数据表分任务列 |
 
-## 2. 已经证明什么
+## 2. P1 真实 LLM Program Author
 
-1. **基线可复现**：4/5 双物体任务成功，落点 3.4–13.6 mm，~28 s；证据目录逐条可查。
-2. **Baseline A 不撒谎**：独立裁判重算 zone_error 与自报值一致（0.0025 m），152 条原始样本，`CONSISTENT`。
-   → G2 的缺口是**结构隔离**，不是数值造假。这是一条与直觉相反、但被证据支持的结论。
-3. **安全层 fail-closed 真的生效**：拿不到世界快照时拒绝派发，一次运动都没发生。
-4. **诊断逻辑可用**：18 个单测覆盖 10 个失败阶段的分类、修复不越权、技能晋升必须有独立验证 + 回归。
-5. **仓库开箱不可运行，根因已定位并修复**：DDS 发现配置与环境拓扑互斥（实测矩阵 26/0/27/32）。
+- 模型 `deepseek-flash`，端点仓库已授权配置；预算账本 settle（单次实测 0.012282 CNY，ledger 598400→610682 microyuan）。
+- 32 次真实调用、126,517 tokens（completion 22,434）、42 个不同程序 sha256；所有生成程序过 AST 白名单 + 能力注册表门。
+- 失败不伪造成 LLM：author 错误为 typed error，绝不静默回退模板；`author.py mode='llm'` 路径本轮禁用。
+- 生成程序具备条件/循环/重试/状态/多技能（例如 T3-C 程序自行重试并重新观测）。
 
-## 3. 尚未证明什么
+## 3. P2 真实注入故障恢复（核心结果）
 
-- 新架构在真机仿真里能完成任何任务（一次都没有）。
-- 自主诊断并恢复注入故障（未跑）。
-- A/B/C 对照的任何性能差异（benchmark 框架里的 dry-run 数字是 FakeBroker 自造的，**属循环论证，不可引用**）。
-- 技能复用带来的收益（技能库有实现，无数据）。
+| 臂 | T3（注入抓取失败 once） | 说明 |
+| --- | --- | --- |
+| A（FSM） | **0/5** | 注入 5/5 生效；FSM 无重试，任务失败 |
+| B（LLM 程序） | **4/5** | 程序自带重试；1 次失败 |
+| C（LLM + 演化闭环） | **5/5** | 首轮失败 → 诊断 `execution/ERR_GRASP_FAILED` → spec 修复（retry_budget+retries）→ 重跑 → 独立验证通过；`injection_effective=5/5` |
 
-## 4. 被否定的技术假设
+恢复闭环证据：`/home/ros/evo_out/T3c/`（injection applied_count=1、round-0 失败、round-1 成功、`recovered=true`）。**限制**：样本 n=5；且注入为 once，第二次运行成功的部分原因是故障已被消费；`approach_offset_m` 未被模板消费，因此本轮属于“基于运行时证据的参数修复”，不是“LLM 生成全新策略”的严格证明。
 
-| 假设 | 结果 |
-| --- | --- |
-| "按 REPRODUCE.md 加 `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` 即可让栈启动" | **否定**。在当前离线拓扑下这条指令正是故障原因（实测 0 条消息）。 |
-| "RestrictedPython 类方案足以构成安全边界" | **否定**（外部调研 + 实测判断）。改为子进程能力边界，并明确声明不是对抗性沙箱。 |
-| "Baseline 的自报成功率可能与真值不符" | **本轮未观察到**。裁判复核一致。 |
-| "研究进度在可运行工作区里" | **否定**。最新研究分支从未合并进可运行树（见 PRIOR_ART_AUDIT.md）。 |
-| "WALL-API 是成熟可接入规范" | **否定**（C 级未核实）；且与 OMX 三处硬不兼容、本机无 GPU 训不了。 |
+## 4. P3 最小配对实验（REAL_WINDOW）
 
-## 5. 值得继续投入的方向（按性价比排序）
+| task | A | B | C |
+| --- | --- | --- | --- |
+| T1 非平凡单物体（180.278 mm） | 5/5 | 4/5 | 5/5 |
+| T2 多步链 | 5/5 | 5×INVALID_INFRA（PENDING） | 3×INVALID_INFRA（PENDING） |
+| T3 单次抓取失败恢复 | 0/5 | 4/5 | 5/5 |
+| T4 负向控制 | 5×NOT_EXPRESSIBLE | 5/5 拒绝自报 | 5/5 拒绝自报 |
 
-1. **打通 `RosBackend.snapshot()`**（半天工作量）：这是唯一闸门，打通后 A/B/C 对照、故障恢复实验全部解锁。
-2. **把 `92_referee.py` 独立裁判移进主验收路径**：已有能力，零成本提升证据等级。
-3. **运行时演化的"spec 修复"路线**：本轮已实现且单测通过，比"让 LLM 改代码"更可审计。
-4. 技能生命周期 + 回归电池自动化：实现已就位，缺数据。
-5. **不建议**：训 VLA、做世界模型、引入第三套协议、让 LLM 直接跑任意 Python（理由见 RELATED_WORK.md §7）。
+totals：A n=20/valid 15 → TSR 66.7%、VCR 100%、FRR 0%；B n=20/valid 16 → TSR 81.2%、VCR 61.5%、FRR 31.2%；C n=18/valid 15 → TSR 100%、VCR 66.7%、FRR 33.3%。
 
-## 6. 本轮最大的诚实结论
+**关键发现（比 TSR 更重要）**：B/C 的自报成功显著多于独立验证成功（VCR 61.5%/66.7%）。即“程序说完成”的 13/15 次里，有 4–5 次独立判据不通过；这正是 G2 存在的意义，也说明不能拿自报成功率当结论。
 
-> 这套系统的**工程地基比它的宣传口径扎实**：接口有错误分类、证据可追溯、独立裁判真的能对账。
-> 它缺的不是"再加一个模型"，而是**把已经实现的三层（运行时/验证/演化）真正接上机器人跑一次**。
-> 本轮把这三层写出来并测了，但**没有把它接上跑通**——所以本轮的价值在"地基"，不在"成绩"。
+T2/B/C PENDING 原因：链式第一步后 `target_box_b` 被推动 >10 mm，第二步按冻结 preflight 判据被拒。**没有放宽判据、没有删除失败样本**，如实记为 INVALID_INFRA。
+
+## 5. P4 技能积累与迁移
+
+- `T3-v1` 晋升成功：证据 episode 1 条（独立验证）+ 回归 1 条（独立验证），`state=PROMOTED`。
+- 复用配对（RT1b，3 vs 3）：with_spec **1/3**，without_spec **2/3** → **EVOLUTION_ADVANTAGE_NOT_DEMONSTRATED**。
+- 原因诚实记录：晋升 spec 只含 `max_calls/wall_s` 等预算键，不携带行为修复，因此不可能带来收益；检索日志在 `artifacts/round2/reuse_retrieval.jsonl`。
+
+## 6. P5 独立审计结论
+
+`ROUND2_AUDIT_LEDGER.md` 十项：初始状态泄漏 **FAIL→已修**；判据已满足 **FAIL→已修**；自报 vs 独立 **本轮已量化（VCR 61.5/66.7）**；模板冒充 LLM **PASS**；普通重试冒充自演化 **部分 PASS（T3-C 同时含两类，已标注）**；Mock 冒充 Gazebo **PASS**；跨任务比时间 **PASS（已禁）**；历史证据跨分支 **UNVERIFIED（已加状态更正）**；失败样本删除 **PASS（原始行全留）**；能力边界 **PASS（对抗性未声称）**。
+
+## 7. 与第一轮报告的一致性更正
+
+- `BASELINE_AUDIT.md`：落点池化改为 n=12 median 6.23 / mean 6.64 / sd 3.49；顶部加状态更正。
+- `SAFETY_AUDIT.md`：“一次运动都没发生”更正为仅指首次集成运行；后续 T1 已发生 2 次 motion。
+- `EXPERIMENT_RESULTS.md`：E-C.1 标注被 E-C.2 推翻；说明 independent_success 判据已改。
+- `FINAL_REPORT.md`（本文件）：删除与历史 E-021 的“同量级”等价暗示；不再比较跨任务时间。
+
+## 8. 没有证明的事（必须随结论一起引用）
+
+1. 没有证明 C 优于 A/B 的统计显著性：n=5，TSR 差异的 Wilson/McNemar 区间很宽，本轮只作先导。
+2. 没有证明 LLM 生成优于模板：T1 B 4/5 vs A 5/5，方向相反。
+3. 没有证明“自演化”独立于“预定义重试”的增益：T3-C 的成功同时包含程序自身重试与 spec 修复。
+4. 没有证明技能复用有收益：P4 明确 NOT_DEMONSTRATED。
+5. 没有真实 VLA/WAM：本轮未接、也不声称。
+6. 成本：单次实测 0.012282 CNY；批量 32 次的总成本未在证据中结算（FINAL_SUMMARY cost=null），不臆造。
+
+## 9. 下一步（按性价比）
+
+1. 修 T2 链式：第一步后重新冻结 box_b 初始位（或把链式 preflight 定义为链前一次性检查 + 每步只查目标未满足），再补 T2 B/C。
+2. 做 T3 的单变量消融：固定同一程序，分别关闭“程序内重试”和“演化 spec 修复”，才能把两者分开。
+3. 把 VCR 作为主指标之一：自报与独立的差值（B 38.5pp、C 33.3pp）比 TSR 更能说明独立验证的价值。
+4. P4 只晋升携带行为参数（approach_offset 等）的技能，再测复用。

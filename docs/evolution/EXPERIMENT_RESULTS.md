@@ -1,4 +1,6 @@
-# EXPERIMENT RESULTS — EvoBot 本轮（2026-12-01）
+# EXPERIMENT RESULTS — EvoBot 第一轮（2026-12-01）
+
+> **状态更正**：E-C.1 的“未跑通”已被 E-C.2 与 Round II 真实运行推翻；independent_success 的判据已改为“最后一次 motion 调用 verified + task 级 object_at_zone verified”。Round II 原始证据见 scripts/round2/ 与 artifacts/round2/，汇总见 ROUND2_EXPERIMENT_DATA.md。
 
 > 原则：只写**跑出来的**数字。没跑成的写"未完成"，不写推断。
 > 全部原始证据在 `/mnt/f/flexcell-stage/setup/acceptance/sessions/week15_battery_89f5a40_*` 与 `/home/ros/evo_out/`。
@@ -41,7 +43,7 @@
 | 自演化闭环（诊断/提议/保留/回滚） | 已实现，**18/18 单测通过** | `flexcell_evolution/test` |
 | **真仿真端到端跑通** | **已完成（1 次，见 E-C.2）** | /home/ros/evo_out/T1/episode_T1-C.json |
 
-### E-C.1 真仿真集成到哪一步
+### E-C.1 真仿真集成到哪一步（**已被 E-C.2 推翻，仅作历史记录**）
 
 `scripts/evo_lead/live_program_run.py` 已在在线栈上跑起：程序被生成、被沙箱执行、能力调用进入 broker、
 broker 调用 `SafetyLayer.admit`。结果全部被拒：

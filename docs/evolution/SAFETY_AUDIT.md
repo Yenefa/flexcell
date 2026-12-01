@@ -24,7 +24,7 @@
 3. **判定不来自被判定者**：`Episode.independent_success` 只由 safety 的 `verified` 标记推导；
    程序自报 `outcome=COMPLETED` 不能改变它（`loop.py` 与 driver 均如此实现）。
 4. **失败关闭（fail-closed）实测**：无世界快照时 safety 返回 REJECT，broker 不派发动作。
-   2026-12-01 的集成运行就是这个状态——**一次真实运动都没有发生**，这正是预期行为。
+   2026-12-01 的首次集成运行就是这个状态——那一次真实运动未发生，这正是预期行为；随后 RosBackend 快照缺陷修复，同一安全层放行了 T1 的 observe/pick/place/verify（2 次 motion，见 EXPERIMENT_RESULTS E-C.2），安全层本身未改动。
 
 ## 3. 已实测的安全行为
 

@@ -1,3 +1,5 @@
+> **状态更正 2026-12-01（Round II）**：§0 与 §6.2 的落点池化已按 n=12 复核更正；其余结论以 ROUND2_AUDIT_LEDGER.md 为准。
+
 # BASELINE AUDIT — EvoBot / FlexCell（2026-12-01）
 
 > 本轮演化分支：`evolution/embodied-coding-agent`，从 `89f5a40` 切出（原分支 `feat/live-false-attach`）。
@@ -13,7 +15,7 @@
 | --- | --- |
 | 仓库能不能跑 | **不能，开箱即坏**。`flexcell start` 在本次会话首次尝试直接 `START FAILED: gz world not ready`；根因是本机 WSL 网络适配器集合变化 + DDS 发现配置互斥，见 §3。修复后 19/19 健康检查通过，启动 21 s。 |
 | 基线 A 成功率 | **4/5 = 80%**（5 次重复窗口，固定场景，无注入）。另有 happy 1/1、recovery（注入 1 次抓取失败）1/1 恢复成功。 |
-| 落点精度 | 3.40–13.57 mm（7 次成功放置），中位数约 8.2 mm |
+| 落点精度 | **n=12 次成功放置**，3.40–13.57 mm，中位数 6.23 mm，均值 6.64 mm，sd 3.49 mm（2026-12-01 复核更正：旧版把 12 个值误记为 7 个） |
 | 单任务墙钟 | 27.9–29.2 s（双物体全链 OBSERVE→PICK→PLACE→VERIFY ×2） |
 | 执行装置规模 | 7 个 flexcell action / 12 个 action server / 63 topics / 226 services / 19,432 行 Python 技能层 / 544 个 test 函数 |
 | 最大结构性问题 | 仓库被切成 **20 个 worktree、两个相距极远的可运行/不可运行状态**；研究进度最新的 `autonomous/flexcell-remediation` 从未合并进可运行工作区（详见 `PRIOR_ART_AUDIT.md`） |
@@ -207,7 +209,7 @@ export FLEXCELL_DDS_PROFILE="$HOME/agentic_workcell_ws/setup/cyclone_loopback_mt
 
 **Baseline A 双物体任务成功率 = 4/5 = 80%**（Wilson 95% CI: 0.376–0.964，n=5，区间极宽，只能作为点估计参考）。
 服务端无重复实例（7 个 server 各 1 个），无孤儿进程。
-**落点误差池化（7 次成功放置）**：3.40 / 4.81 / 4.91 / 5.81 / 6.65 / 8.17 / 8.33 / 8.54 / 10.95 / 13.57 mm → 中位数 8.25 mm，最大 13.57 mm。
+**落点误差池化（n=12 次成功放置，2026-12-01 复核更正）**：2.47 / 3.40 / 3.49 / 4.81 / 4.91 / 5.81 / 6.65 / 8.17 / 8.33 / 8.54 / 10.95 / 13.57 mm → 中位数 6.23 mm，均值 6.64 mm，sd 3.49 mm，最大 13.57 mm。旧版把 12 个值写成 7 个并漏掉最小的两个，中位数 8.25 不可复算。
 
 ### 6.3 这次基线**没有**证明的事
 

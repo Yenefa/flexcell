@@ -123,6 +123,10 @@ def propose(diagnosis: Diagnosis, spec: Dict[str, Any], *, attempt: int,
         return None
     strategy, patch, rationale, effect = entry
     patch = dict(patch)
+    # The template author reads 'retries'; the loop speaks 'retry_budget'. Carry
+    # both so a parameter repair is not inert because of a naming mismatch.
+    if "retry_budget" in patch:
+        patch.setdefault("retries", int(patch["retry_budget"]))
     if diagnosis.stage == "safety":
         # A safety rejection is not a robot problem: never relax, only retarget.
         patch["never_loosen_safety"] = True

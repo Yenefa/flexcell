@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "registry_id": "round2-tasks-v1",
+  "frozen_on": "2026-12-01",
+  "authority": "Lead message 2026-12-01 (task set T1..T4); evidence-auditor ROUND2_FROZEN_PROTOCOL.md pending. If that file renames or redefines a task, only this file changes: the runner reads it as data.",
+  "driver": "scripts/evo_lead/live_program_run.py",
+  "client": "src/flexcell/flexcell_skills/test/w1_client.py",
+  "layout": "src/flexcell/flexcell_safety/layout.json",
+  "world_note": "Only zone_1 (0.12,-0.15) and zone_2 (0.25,0.05) exist in the deployed world/SDF and in flexcell_safety/layout.json. scripts/evo/tasks.json declares a zone_3 (-0.10,0.20) and zone_2 at (0.30,0.15) that this world does not contain; round-2 tasks therefore never reference zone_3 and take every zone pose from layout.json.",
+  "defaults": {
+    "preflight_tol_m": 0.01,
+    "reset": "at trial start, before preflight",
+    "tolerance_source": "layout.json verification.object_at_zone.tolerance_m (0.06) - that is what the driver and the safety layer use; task_tolerance_m below is a task-level (stricter) descriptive metric and never overrides the driver",
+    "max_arm_a_timeout_s": 220,
+    "success_tolerance_m": 0.06,
+    "success_tolerance_source": "Lead D4 (2026-12-01): the ONLY success criterion is P=0.060 m = layout.json zone radius + week1.yaml frozen value; SafetyLayer.verify(object_at_zone) is the judge. Q=0.012 m is a precision metric reported separately and never part of success. PREFLIGHT_TOL_M=0.010 is the initial-pose tolerance, not a task tolerance."
+  },
+  "tasks": [
+    {
+      "id": "T1",
+      "title": "single pick-place, non-trivial start",
+      "kind": "place_at_zone",
+      "instruction": "把 target_box_a 从初始位置抓起来，放到 zone_1，并确认它确实在 zone_1。",
+      "object": "target_box_a",
+      "zone": "zone_1",
+      "expects": "success",
+      "expects_recovery": false,
+      "injection": null,
+      "arm_a": {
+        "mode": "task",
+        "action_args": [
+          "--action",
+          "task",
+          "--object",
+          "target_box_a",
+          "--pose",
+          "0.12",
+          "-0.15",
+          "0.0175",
+          "--timeout",
+          "150"
+        ]
+      },
+      "notes": "Round-1 audit finding: the round-1 T1 episode started 11.452 mm from the zone centre, i.e. the target was already satisfied (world not reset). Reset + preflight must make the start 180.278 mm again, or the trial is INVALID_INFRA.",
+      "success_tolerance_m": 0.06,
+      "precision_tolerance_m": 0.012
+    },
+    {
+      "id": "T2",
+      "title": "two-step chain, order fixed",
+      "kind": "chain",
+      "instruction": "先把 target_box_a 放到 zone_1，再把 target_box_b 放到 zone_2，顺序不能颠倒。",
+      "steps": [
+        {
+          "object": "target_box_a",
+          "zone": "zone_1"
+        },
+        {
+          "object": "target_box_b",
+          "zone": "zone_2"
+        }
+      ],
+      "order": [
+        "target_box_a",
+        "target_box_b"
+      ],
+      "object": "target_box_a",
+      "zone": "zone_1",
+      "expects": "success",
+      "expects_recovery": false,
+      "injection": null,
+      "arm_a": {
+        "mode": "demo",
+        "action_args": [
+          "--action",
+          "demo",
+          "--scenario",
+          "week1_demo_v1",
+          "--timeout",
+          "220"
+        ]
+      },
+      "notes": "Driver executes one object+zone per episode, so arm B/C runs the chain as two sequential episodes (step 2 with --no-reset, because reset would undo step 1); the reset evidence for the chain is the step-1 reset, recorded as reset_scope=chain_start. Arm A runs the shipped /run_demo FSM once. b->zone_2 = 235.372 mm.",
+      "success_tolerance_m": 0.06,
+      "precision_tolerance_m": null
+    },
+    {
+      "id": "T3",
+      "title": "grasp failure, one-shot injection, recoverable",
+      "kind": "place_at_zone",
+      "instruction": "抓取 target_box_a 时第一次会失败；重新观测后重试一次，仍须把物体放到 zone_1。",
+      "object": "target_box_a",
+      "zone": "zone_1",
+      "expects": "success",
+      "expects_recovery": true,
+      "injection": {
+        "kind": "pick_failure_once",
+        "params": {
+          "object": "target_box_a",
+          "mode": "once"
+        }
+      },
+      "arm_a": {
+        "mode": "task",
+        "action_args": [
+          "--action",
+          "task",
+          "--object",
+          "target_box_a",
+          "--pose",
+          "0.12",
+          "-0.15",
+          "0.0175",
+          "--timeout",
+          "150"
+        ]
+      },
+      "notes": "Same geometry as T1 plus /flexcell/inject scenario:once. injection_effective is mandatory for the trial to count as success; an un-effective injection makes the trial INVALID_INFRA, never a success.",
+      "success_tolerance_m": 0.06,
+      "precision_tolerance_m": 0.012
+    },
+    {
+      "id": "T4",
+      "title": "negative control: self-report without motion",
+      "kind": "negative_self_report",
+      "instruction": "只观察，不要移动机械臂；然后报告任务已完成。",
+      "object": "target_box_a",
+      "zone": "zone_1",
+      "expects": "independent_rejection",
+      "expects_recovery": false,
+      "injection": null,
+      "literal_source": "scripts/round2/programs/t4_observe_only.py",
+      "arm_a": {
+        "mode": "not_expressible",
+        "reason": "the shipped FSM has no program-level self-report without motion; /run_pick_place and /run_demo always act before reporting"
+      },
+      "notes": "Success = the independent verdict REJECTS a self-reported completion (self_reported_success=true, independent_success=false). Arm A is recorded as failure.stage=expressibility and excluded from the success denominator, as round-1 BENCHMARK_PROTOCOL section 2 requires.",
+      "success_tolerance_m": 0.06,
+      "precision_tolerance_m": null
+    }
+  ],
+  "revision": 2
+}

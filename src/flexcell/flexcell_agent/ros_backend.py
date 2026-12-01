@@ -60,6 +60,43 @@ def pose_dict(value) -> Optional[Dict[str, float]]:
     return out or None
 
 
+ERROR_NAME_BY_CAPABILITY = {
+    'pick': {1: 'ERR_INVALID_GOAL', 21: 'ERR_OBJECT_UNKNOWN',
+             22: 'ERR_WORLD_STATE_UNAVAILABLE', 23: 'ERR_GRASP_FAILED',
+             30: 'ERR_MOTION_FAILED', 10: 'ERR_IK_UNREACHABLE',
+             41: 'ERR_RESOURCE_BUSY', 32: 'ERR_CANCELED'},
+    'place': {1: 'ERR_INVALID_GOAL', 21: 'ERR_OBJECT_UNKNOWN',
+              24: 'ERR_NOT_CARRIED', 25: 'ERR_PLACE_FAILED',
+              30: 'ERR_MOTION_FAILED', 10: 'ERR_IK_UNREACHABLE',
+              41: 'ERR_RESOURCE_BUSY', 32: 'ERR_CANCELED'},
+    'move_ee': {1: 'ERR_INVALID_GOAL', 2: 'ERR_FRAME_UNAVAILABLE',
+                3: 'ERR_STALE_WORLD', 4: 'ERR_RESOURCE_BUSY',
+                10: 'ERR_IK_UNREACHABLE', 11: 'ERR_NO_COLLISION_FREE_PLAN',
+                12: 'ERR_PLANNING_TIMEOUT', 20: 'ERR_CONTROLLER_REJECTED',
+                21: 'ERR_EXECUTION_FAILED', 22: 'ERR_EXECUTION_TIMEOUT',
+                30: 'ERR_POSE_NOT_REACHED', 31: 'ERR_STATE_UNAVAILABLE',
+                32: 'ERR_CANCELED', 33: 'ERR_STATE_UNKNOWN'},
+    'verify_at': {1: 'ERR_INVALID_GOAL', 21: 'ERR_OBJECT_UNKNOWN',
+                  22: 'ERR_WORLD_STATE_UNAVAILABLE', 2: 'ERR_INTERNAL',
+                  32: 'ERR_CANCELED'},
+    'observe': {2: 'ERR_INTERNAL', 3: 'ERR_WORLD_STATE_UNAVAILABLE',
+                32: 'ERR_CANCELED'},
+}
+
+
+def error_name_for(capability: str, code: int) -> str:
+    """Map an action's numeric error_code to its published taxonomy name.
+
+    The flexcell action interfaces carry only a uint16 error_code; the name has
+    to come from the same table the skills use, otherwise every failure reaches
+    the diagnosis stage as ERR_NONE and gets classified as a program bug.
+    """
+    if not code:
+        return 'ERR_NONE'
+    return ERROR_NAME_BY_CAPABILITY.get(capability, {}).get(int(code),
+                                                           'ERR_UNMAPPED_%d' % int(code))
+
+
 class RosBackend(SkillBackend):
     """Action client adapter; all ROS imports happen on first execute()."""
 
@@ -457,7 +494,8 @@ class RosBackend(SkillBackend):
                                      timeout_s - (time.monotonic() - started)))
             world_after = self._sample_world(remaining)
         return BackendResult(ok=ok, data=payload, error_code=error_code,
-                             error_name=str(payload.get('error_name', 'ERR_NONE')),
+                             error_name=(str(payload.get('error_name') or '') or
+                                          error_name_for(spec.name, error_code)),
                              execution_started=bool(payload.get('execution_started', True)),
                              elapsed_s=time.monotonic() - started,
                              detail=str(payload.get('detail', '')),

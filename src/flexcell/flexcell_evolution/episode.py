@@ -49,10 +49,12 @@ class CallRecord:
     safety_code: str = ''
     checks_failed: List[str] = field(default_factory=list)
     data: Dict[str, Any] = field(default_factory=dict)
+    postconditions: List[str] = field(default_factory=list)
+    verification: List[Dict[str, Any]] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
-        return self.status in ('SUCCEEDED', 'VERIFIED') and self.error_code == 0
+        return self.status in ('SUCCEEDED', 'VERIFIED', 'EXECUTED') and self.error_code == 0
 
 
 @dataclass

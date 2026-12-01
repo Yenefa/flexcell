@@ -69,3 +69,13 @@
 - 『A′/B 配对完成』是 oracle 误标，`paired.sh` 从未编译。
 **硬约束（已吸收进本轮）**：n=5 只能作点估计；不引用 `passed=true`/`status=SUCCESS` 摘要位；
 `C-no-verify` 一类对照必须回到独立判据。本轮 FINAL_REPORT 因此给 CONDITIONAL GO，且明确不引用 dry-run 数字。
+
+## R5 — Round II：真实 LLM、真实注入恢复、真实配对窗口（2026-12-02）
+
+**H5**：第一轮的架构能在真实 Gazebo 上产生可归因的能力差异。
+**结果：部分成立。** REAL_WINDOW seed=21 trials=5：
+- T1 非平凡单物体：A 5/5、B 4/5、C 5/5；
+- T3 注入故障：**A 0/5、B 4/5、C 5/5**（C 的恢复经独立验证）；
+- 但 B/C 的 Verified Completion 只有 61.5%/66.7%——自报成功多于独立确认，这是本轮最重要的负面发现；
+- T2 链式 B/C 因冻结 preflight 拒绝而 PENDING；P4 复用无收益（NOT_DEMONSTRATED）。
+**判断**：LLM 程序 + 运行时修复在注入恢复上明显优于固定 FSM；但“自演化优于预定义重试”未被单变量隔离，不能宣称。
