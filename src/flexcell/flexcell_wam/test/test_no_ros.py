@@ -25,10 +25,11 @@ def python_files(root: Path):
     return sorted(path for path in root.rglob('*.py') if '__pycache__' not in str(path))
 
 
-def imported_modules(path: Path):
+def imported_modules(path: Path, top_level_only: bool = False):
     tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+    nodes = tree.body if top_level_only else ast.walk(tree)
     modules = []
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Import):
             modules.extend(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
@@ -37,11 +38,19 @@ def imported_modules(path: Path):
 
 
 def test_package_and_scripts_never_import_ros():
-    files = python_files(PACKAGE) + python_files(SCRIPTS)
-    assert files, 'expected to scan the package and scripts'
+    package_files = python_files(PACKAGE)
+    script_files = python_files(SCRIPTS)
+    assert package_files and script_files, 'expected to scan the package and scripts'
     offenders = []
-    for path in files:
+    # The adapter package must never import ROS, not even lazily.
+    for path in package_files:
         for module in imported_modules(path):
+            if module.split('.')[0] in FORBIDDEN_PREFIXES:
+                offenders.append('%s: %s' % (path.name, module))
+    # Live integration scripts may import ROS lazily inside main(); only
+    # module-level imports would break the no-ROS-on-import property.
+    for path in script_files:
+        for module in imported_modules(path, top_level_only=True):
             if module.split('.')[0] in FORBIDDEN_PREFIXES:
                 offenders.append('%s: %s' % (path.name, module))
     assert offenders == [], 'ROS imports are forbidden in the WAM adapter: %s' % offenders

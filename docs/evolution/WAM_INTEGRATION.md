@@ -267,3 +267,13 @@ B/C 的 VCR 仍显著低于 TSR（70.6%/75%）：自报成功多于独立确认�
 2. 自演化仍未与“预定义重试”分离出成功增益（R2 单变量消融：两者最终程序 hash 相同、4/5 vs 4/5）。
 3. VCR 差距说明独立验证仍在持续抓到自报过度乐观。
 4. WAM 只是接口与执行链路；模型能力未验证。
+
+### 11.5 路由组模型作为 action-chunk proposer（Round IV）
+
+新增 `flexcell_wam/llm_chunk_backend.py`：同一个 `WamBackend` 契约，后端是 Magpie 路由组的 `group/group`（OpenAI 兼容，`http://127.0.0.1:3425/v1`），不是世界模型。
+
+- 真实调用实测：prompt 321 tokens / completion 476 / total **797**，延迟 **5.03 s**，返回 2 个 `eef_se3` 路点（0.22,0,0.15 → 0.22,0,0.045），provenance 含 prompt/response sha256；
+- `capabilities()` 明确 `kind=llm_action_chunk`、`is_world_action_model=False`；
+- 纯 Python 测试 4 个（合法 chunk、HTTP 错误、schema 错误、缺端点），全套 WAM 测试 **83 passed**；包内仍无 ROS import（live 脚本只允许函数内延迟 import）。
+
+边界：它是“让通用模型提议路点”，没有动力学/世界模型，不得称为 WAM，也不得报告 WAM 成功率。

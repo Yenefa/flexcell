@@ -98,3 +98,9 @@
 **H9**：T2 的失败是判据问题还是执行问题？**执行问题**：step-scoped instruction + 步间回安全位后，A 5/5、B 4/5、C 5/5；B 的唯一失败是物理抬升 28mm<30mm。
 **H10**：WAM 动作块能否与经典技能共用一道安全门完成抓放？**能**：hybrid shadow 两条 move_ee 经 admit 执行（2.80/6.71 mm），pick/place/verify 通过（10.83 mm）。仍非模型推理。
 **工程**：stack_guard 分类/修复 gz-transport 僵死，4 单测 + 在线 HEALTHY。
+
+## R9 — Round IV：路由组模型接入（2026-12-03 凌晨）
+
+**H11**：路由组  能否作为 LLM author 与 action-chunk proposer 的真实后端？**能**：author 一次 6,700 tokens 生成合法程序；action-chunk 797 tokens/5.03s 返回 2 路点。
+**边界**：action-chunk 不是 WAM（），不得报 WAM 成功率。
+**进行中**：五小时班次用 group/group 跑 T1/T2/T3/T4 的 B/C 窗口，04:45 自动关栈。
