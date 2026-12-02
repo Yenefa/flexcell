@@ -104,3 +104,9 @@
 **H11**：路由组 group/group 能否作为 LLM author 与 action-chunk proposer 的真实后端？**能**：author 一次 6,700 tokens 生成合法程序；action-chunk 797 tokens / 5.03 s 返回 2 路点。
 **边界**：action-chunk 不是 WAM（is_world_action_model=False），不得报 WAM 成功率。
 **进行中**：五小时班次用 group/group 跑 T1/T2/T3/T4 的 B/C 窗口，04:45 自动关栈。
+
+## R10 — Round IV：五小时路由组模型班次（2026-12-03 凌晨）
+
+**H12**：把 author 换成路由组 group/group 后，A/B/C 结论是否保持？**部分保持**：C>T1/T2/T3 在组模型下仍成立（T1 81.0 vs 66.7、T3 69.2 vs 43.5），但绝对水平显著低于 deepseek-flash；组模型 T3 的 C 只有 69.2%，deepseek 为 5/5。
+**H13**：五小时班次是否产生新证据？**是，但主要是模型差异与工程可靠性**：777,415 tokens、9 窗口、136 trial；harness bug 12 条已修并重跑；reset 抖动经有限重试消除；栈守卫未触发重启。
+**结论**：模型选择的影响大于本轮演化差异；不能把组模型结果当作演化优势。
