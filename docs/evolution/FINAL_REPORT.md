@@ -92,3 +92,37 @@ T2/B/C PENDING 原因：链式第一步后 `target_box_b` 被推动 >10 mm，第
 2. 做 T3 的单变量消融：固定同一程序，分别关闭“程序内重试”和“演化 spec 修复”，才能把两者分开。
 3. 把 VCR 作为主指标之一：自报与独立的差值（B 38.5pp、C 33.3pp）比 TSR 更能说明独立验证的价值。
 4. P4 只晋升携带行为参数（approach_offset 等）的技能，再测复用。
+
+---
+
+## 10. Round II 追加验证（2026-12-02 下午）
+
+### 10.1 T2 链式重跑（W_R2WIN3，新判据）
+
+链第 ≥2 步不再要求 canonical 初始位（那是链首约束），改查 available / 目标未满足 / 出盘 / 新鲜 / revision 递增 / SafetyLayer 准入；位移只记录。结果：
+
+- B：3×INVALID_INFRA + 2×CHAIN_STEP_FAILED；C：2×INVALID_INFRA + 3×NOT_RECOVERED，0 success。
+- 真实原因（不是判据洗白）：① 每步需要 step-scoped instruction；② 第 2 步 pick 报 `ERR_MOTION_FAILED`。
+- 结论：T2 B/C 仍 PENDING，链式多步任务在本轮没有跑通；A 5/5 保持。
+
+### 10.2 单变量消融（ABL_R2，真实动作，seed=21，N=5）
+
+| 条件 | 起始 spec | 演化 | 成功 | 最终程序 hash |
+| --- | --- | --- | --- | --- |
+| no_retry | retries=1 | 无 | **0/5** | 1f108b8f… |
+| predefined_retry | retries=2 | 无 | **4/5** | c6ca1e57… |
+| evolution_repair | retries=1 | 有 | **4/5**（repaired 5/5） | c6ca1e57… |
+
+(b) 与 (c) 最终程序 sha256 **完全相同**，成功率也相同 → **EVOLUTION_ADVANTAGE_NOT_DEMONSTRATED**。
+这条比 TSR 更值钱：它把“普通重试”和“自演化”在单变量下分开了——本轮的自演化只买到“不用人预先写重试次数”，没买到成功率。
+
+### 10.3 WAM 接入（`flexcell_wam`）
+
+- 新增 `WamBackend` Protocol、`Observation`/`ActionChunk`/`WamAction`（frame/representation 显式）、6-DoF→OMX 4-DOF+夹爪投影、`AdmissionBridge`（逐动作过现有 `SafetyLayer.admit`）、`ShadowWamBackend`/`MockWamBackend`/`HttpWamBackend` 骨架。
+- 实测：**79 个纯 Python 用例全绿**；shadow fixture sha256 `ddac8151…`；两条 `move_ee` chunk 经 9 项安全检查 **ALLOW**，夹爪直令 **REJECT** `ERR_WAM_GRIPPER_REQUIRES_SKILL`；包内无 rclpy import（AST 测试）。
+- **本轮没有任何真实 WAM 推理**：Shadow 是手写固定回放（`is_model_inference=False`），Mock 是故障注入器，HTTP 适配器未连真实服务且未配置端点时构造即 typed error。
+- 本机不可行的量化理由：VRAM=0、RAM 15 GB；Wall-OSS-0.5 微调 ≥48 GB、DreamZero 14B、AW-0 无权重。真跑需要 GPU/凭据，记为 Blocker，不伪造。
+
+### 10.4 环境观察（影响复现）
+
+长时间真实窗口后 gz-transport 的 `/gazebo/worlds` 服务会卡死（模型列表 MISSING、reset 的 respawn `transport_ok=false`）；`flexcell stop` → `start` 后 19/19 恢复。已写入复现须知，避免把环境僵死误判成任务失败。

@@ -153,7 +153,9 @@ def normalize_statuses(episode):
 def episode_from_artifacts(trial_dir: Path):
     """Rebuild the Episode the diagnoser consumes (it reads only Episode fields)."""
     from flexcell_evolution.episode import Episode
-    files = sorted(Path(trial_dir).glob("episode_*.json"))
+    # rglob: a chain trial writes episode_*.json under step1/ and step2/,
+    # so a non-recursive glob would make the repair loop blind to chain failures.
+    files = sorted(Path(trial_dir).rglob("episode_*.json"))
     if not files:
         return None
     payload = L.read_json(files[-1], {}) or {}

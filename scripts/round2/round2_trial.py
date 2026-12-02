@@ -628,11 +628,7 @@ def run_literal_source(*, task, definition, arm, trial, seed, out_dir, timeout_s
         episode.unverified_postconditions = sorted(set(unverified) - set(verified))
         motion = [c for c in calls if c.capability in MOTION]
         episode.self_reported_success = episode.outcome == "COMPLETED"
-        episode.independent_success = bool(
-            episode.self_reported_success and motion
-            and all(c.verified for c in motion)
-            and "object_at_zone" in episode.verified_postconditions
-            and not episode.unverified_postconditions)
+        episode.independent_success = _driver_independent_success(episode)
         episode.author_mode = "literal"
         episode.evidence_dir = str(td)
         episode.wall_s = time.time() - started
@@ -785,10 +781,16 @@ def run_dry(*, task, definition, arm, trial, seed, out_dir, author, spec_payload
                            for item in call.verification if item.get("verified")})
         unverified = sorted({str(item.get("postcondition")) for call in calls
                              for item in call.verification if not item.get("verified")} - set(verified))
+        from flexcell_evolution.episode import Episode as _Episode
         motion = [c for c in calls if c.capability in MOTION]
         self_reported = str(getattr(result, "outcome", "")) == "COMPLETED"
-        independent = bool(self_reported and motion and all(c.verified for c in motion)
-                           and "object_at_zone" in verified and not unverified)
+        _probe = _Episode(program_id="dry-%s" % task["id"], task_id=task["id"],
+                          arm=arm, source_sha256="")
+        _probe.calls = calls
+        _probe.self_reported_success = self_reported
+        _probe.verified_postconditions = verified
+        _probe.unverified_postconditions = unverified
+        independent = _driver_independent_success(_probe)
         after = backend.snapshot()
         layer_outcome = safety.verify("object_at_zone", object_name=task["object"],
                                       zone=task["zone"], world_before=snap,
@@ -898,6 +900,23 @@ class DryFakeBackend:
         return backend
 
 
+def _driver_independent_success(episode) -> bool:
+    """live_program_run.main() completion rule, verbatim (driver v2, lines 335-346).
+
+    The FINAL motion call must be verified, NOT every motion call: a retry whose
+    first attempt failed and whose second succeeded still completed the task.
+    Keeping this in one place stops the in-process paths (chain, literal source,
+    ablation dry-run) from drifting away from the driver's judgement.
+    """
+    motion = [c for c in episode.calls if c.capability in MOTION]
+    last_motion = motion[-1] if motion else None
+    return bool(episode.self_reported_success
+                and last_motion is not None
+                and last_motion.verified
+                and "object_at_zone" in episode.verified_postconditions
+                and not episode.unverified_postconditions)
+
+
 def _assemble_episode(*, LPR, task_id, arm, source, broker, timeout_s, program_id):
     """Run one authored program and build an Episode exactly as the driver does."""
     from flexcell_agent.runtime import RunLimits, run_program
@@ -920,13 +939,8 @@ def _assemble_episode(*, LPR, task_id, arm, source, broker, timeout_s, program_i
             (verified if item.get("verified") else unverified).append(name)
     episode.verified_postconditions = sorted(set(verified))
     episode.unverified_postconditions = sorted(set(unverified) - set(verified))
-    motion = [c for c in calls if c.capability in MOTION]
     episode.self_reported_success = episode.outcome == "COMPLETED"
-    episode.independent_success = bool(
-        episode.self_reported_success and motion
-        and all(c.verified for c in motion)
-        and "object_at_zone" in episode.verified_postconditions
-        and not episode.unverified_postconditions)
+    episode.independent_success = _driver_independent_success(episode)
     episode.wall_s = time.time() - started
     return episode, calls, result
 
@@ -965,6 +979,8 @@ def run_chain_inprocess(*, task, arm, trial, seed, out_dir, author, spec_payload
         "started_at": L.iso_now(),
     }
     step_facts = []
+    chain_start_revision = None
+    chain_start_positions = {}
     with RosSession() as backend:
         reset_report = LPR.reset_world(layout)
         manifest["reset"] = {k: reset_report.get(k) for k in
@@ -976,7 +992,24 @@ def run_chain_inprocess(*, task, arm, trial, seed, out_dir, author, spec_payload
             step_dir = td / ("step%d" % index)
             step_dir.mkdir(parents=True, exist_ok=True)
             L.write_json(step_dir / "task_definition.json", definition)
-            report, world = LPR.preflight(backend, layout, definition, reset_report)
+            if index == 1:
+                # The strict, canonical-pose gate belongs to the CHAIN START only.
+                report, world = LPR.preflight(backend, layout, definition, reset_report)
+                report["criteria"] = ("driver_episode_preflight (reset verified + canonical "
+                                      "pose <= 10 mm) -- chain start only")
+                if world is not None:
+                    chain_start_revision = getattr(world, "revision", None)
+                    chain_start_positions = {name: list(getattr(obj, "position", ()))
+                                             for name, obj in
+                                             (getattr(world, "objects", {}) or {}).items()}
+            else:
+                # Steps >= 2: the canonical pose is no longer a valid requirement
+                # (step 1 legitimately moves the arm through the cell).  See
+                # round2_lib.preflight_chain_step and ROUND2_CHAIN_FIX.md.
+                report, world = L.preflight_chain_step(
+                    backend=backend, layout=layout, definition=definition, safety=safety,
+                    step_index=index, previous_revision=chain_start_revision,
+                    chain_start_positions=chain_start_positions)
             L.write_json(step_dir / "preflight.json", report)
             if report["verdict"] != "VALID":
                 verdict = L.judge(task=task, definition=definition, arm=arm, trial=trial,
@@ -1025,6 +1058,8 @@ def run_chain_inprocess(*, task, arm, trial, seed, out_dir, author, spec_payload
                 "after_position": after_pos,
                 "definition": definition,
                 "preflight": report["verdict"],
+                "preflight_criteria": report.get("criteria"),
+                "displacement_m": report.get("displacement_m"),
                 "preflight_reasons": report["reasons"],
                 "episode_file": str(path),
                 "outcome": episode.outcome,
@@ -1053,6 +1088,14 @@ def run_chain_inprocess(*, task, arm, trial, seed, out_dir, author, spec_payload
     manifest.update({"outcome": verdict["success_basis"], "success": verdict["success"],
                      "author_spec_per_step": {"object": step_facts[-1]["object"],
                                               "zone": step_facts[-1]["zone"]},
+                     "chain_start_revision": chain_start_revision,
+                     "chain_start_positions": chain_start_positions,
+                     "step_criteria": [
+                         {"step": i + 1, "object": s["object"], "zone": s["zone"],
+                          "preflight_criteria": s.get("preflight_criteria"),
+                          "verdict": s["preflight"],
+                          "displacement_m": s.get("displacement_m")}
+                         for i, s in enumerate(step_facts)],
                      "step2_reset_source": "chain_start reset report reused",
                      "steps": [{k: s[k] for k in ("object", "zone", "success",
                                                   "preflight", "outcome",

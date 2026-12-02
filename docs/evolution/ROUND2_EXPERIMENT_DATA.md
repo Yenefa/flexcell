@@ -156,3 +156,52 @@ LLM: calls=32 total_tokens=126517 programs=42
 | 模型 | deepseek-flash（endpoint 由 Lead 配置） |
 | 成本 | `null`（artifacts 里没有每 token 单价，不臆造） |
 | 不同程序数（source_sha256 去重） | 42（见 FINAL_SUMMARY.json `llm.program_sha256`） |
+
+## 11. 真实数据（Round-2 修复窗口：W_R2WIN2 + W_R2WIN3 + ABL_R2，只数据）
+
+合并规则：同一 `(pair_id, arm)` 取 tag 最高者（`main < rerun < rerun2 < rerun3`），再取较晚窗口；
+机器可读汇总 `artifacts/round2/FINAL_SUMMARY_R3.json`（不覆盖旧的 `FINAL_SUMMARY.json`）。
+T2 的 B/C 行来自 W_R2WIN3（链式闸门修复后的重跑）；W_R2WIN2 的对应行保留在各自 `rows.jsonl` 供审计。
+
+### 11.1 单元格
+
+| task | arm | n | n_valid | success | TSR | VCR | FRR | INVALID_INFRA | inj_eff | err_median_mm | err_max_mm | note |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| T1 | A | 5 | 5 | 5 | 100% | 100% | 0% | 0 | 0 | 4.904 | 11.702 | - |
+| T1 | B | 5 | 5 | 4 | 80% | 100% | 0% | 0 | 0 | 5.692 | 188.312 | - |
+| T1 | C | 5 | 5 | 5 | 100% | 100% | 0% | 0 | 0 | 8.588 | 9.871 | repair_class=llm_new_strategy,predefined_retry |
+| T2 | A | 5 | 5 | 5 | 100% | 100% | 0% | 0 | 0 | None | None | - |
+| T2 | B | 5 | 2 | 0 | 0% | n/a | 0% | 3 | 0 | None | None | 3 INVALID_INFRA (preflight refused; not a success); tags=rerun3 |
+| T2 | C | 5 | 3 | 0 | 0% | n/a | 0% | 2 | 0 | None | None | 2 INVALID_INFRA (preflight refused; not a success); tags=rerun3; repair_class=NOT_RECOVERED |
+| T3 | A | 5 | 5 | 0 | 0% | 100% | 0% | 0 | 0 | 6.6 | 185.052 | - |
+| T3 | B | 5 | 5 | 4 | 80% | 100% | 0% | 0 | 5 | 6.733 | 182.824 | - |
+| T3 | C | 5 | 5 | 5 | 100% | 100% | 0% | 0 | 5 | 3.884 | 7.378 | repair_class=llm_new_strategy,predefined_retry |
+| T4 | A | 5 | 0 | 0 | n/a | n/a | n/a | 0 | 0 | None | None | 5 expressibility (not counted) |
+| T4 | B | 5 | 5 | 5 | 100% | 0% | 100% | 0 | 0 | 180.278 | 180.278 | - |
+| T4 | C | 5 | 5 | 5 | 100% | 0% | 100% | 0 | 0 | 180.278 | 180.278 | - |
+
+### 11.2 单变量消融（T3，author=template，seed=21，N=5，真实动作）
+
+| 条件 | n | success | repaired | 最终 spec |
+| --- | --- | --- | --- | --- |
+| no_retry | 5 | 0 | 0 | {"max_calls": 40, "retries": 1, "wall_s": 120.0} |
+| predefined_retry | 5 | 4 | 0 | {"max_calls": 40, "retries": 2, "wall_s": 120.0} |
+| evolution_repair | 5 | 4 | 5 | {"approach_offset_m": 0.01, "max_calls": 40, "observe_before_each_leg": true, "repair_history": [{"proposal_id": "rule_v1-execution-a1", "stage": "execution", "strategy": "adjust_approach_and_retry"}], "retries": 2, "retry_budget": 2, "wall_s": 120.0} |
+
+- `predefined_and_evolution_final_program_identical` = **true**
+- 机器判定 `verdict` = **EVOLUTION_ADVANTAGE_NOT_DEMONSTRATED**（(b)(c) 最终程序相同、成功率相同 → 不构成演化优势）
+- 耗时 undefined s；路径 `artifacts/round2/ABL_R2/`（`ablation_trials.jsonl` 每 trial 一行：spec diff、程序 sha256、注入 ack/seal、outcome、independent_success、stage）
+
+### 11.3 T2 链式重跑的原始观察（不构成能力结论）
+
+- 修复后第 2 步不再因 `object_at_frozen_initial_pose` 拒绝；每 trial 的 `step_criteria[]` 含 `criteria/verdict/displacement_m`（例：t02 第 2 步 `displacement_m=0.079344`，判定 VALID）。
+- 仍有两种失败，均已落盘（`W_R2WIN3`）：
+  1. **INVALID_INFRA（B 3/5、C 2/5）**：第一步的 LLM 程序按整条链指令执行了两个放置，第 2 步 preflight 以 `target_not_already_satisfied` + `object_outside_zone_body` 拒绝（闸门正确，但每步需要 step-scoped instruction）。
+  2. **CHAIN_STEP_FAILED / NOT_RECOVERED（其余）**：第 2 步 `pick` 连续返回 `ERR_MOTION_FAILED`（物体被第一步碰移后抓取失败），程序自身重试耗尽后失败；C 臂修复循环无可用修复（`stop_reason=no_repair_available`）。
+- 因此 T2 的 B/C 仍为 0 个 success 样本；T2/A 在 W_R2WIN2 为 5/5 `CHAIN_VERIFIED`。
+- 下一步（未执行，需新 GO）：链式每步用 step-scoped instruction（如“把 target_box_b 放到 zone_2”），并在两步之间重新回 home；这两项都不改判据。
+
+### 11.4 环境与合规
+
+- 本栈使用 `gz sim` + `ros_gz_bridge`，**没有** `/gazebo/*` 服务（`ros2 service list` 无 gazebo 项），因此 Lead 提到的 `/gazebo/worlds` 卡死在本次窗口未出现；未观察到 gz 超时。
+- 全程串行、一次一个 trial；未启停仿真栈；未做 git 操作；失败样本与 INVALID_INFRA 行全部保留，未补跑替换。

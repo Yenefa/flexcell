@@ -1,0 +1,195 @@
+# WAM Integration — 接口、Shadow/Mock 边界与不可行性（2026-12-02）
+
+> **声明（必须放最前面）：本轮没有任何真实 WAM 推理发生。**
+> 仓库里不存在 WAM 权重、不存在 CUDA 推理路径、没有调用过任何模型服务。
+> 本包提供的是**经过单测的扩展接口** + **明确标注来源的 Shadow 固定回放** + **可编程 Mock** +
+> **不伪造响应的 HTTP 适配器骨架**。任何把 `fixture_sha256` 的 chunk 说成"模型输出"的表述都是错的。
+
+## 0. 契约出处（先澄清一件事）
+
+`docs/evolution/ARCHITECTURE.md` v0 里**没有**单独的 "Backend" 小节（它冻结的是 L3 能力契约、
+L2 `SafetyLayer.admit/verify` 签名、L4 `run_program` 与四态）。因此本包不发明新契约，只做两件事：
+
+1. **复用** §1 的分层与不变量 I3/I4：任何会动的东西必须先过 L2 裁决，技能/模型自报不算成功；
+2. **复用** §3.2 的 `SafetyLayer.admit(ActionRequest, WorldSnapshot, RobotSnapshot) -> Verdict`
+   作为唯一安全门，不新增旁路。
+
+如果后续要为 WAM 冻结一份正式 Backend 契约，应改 `ARCHITECTURE.md` 并记入 `EVOLUTION_LOG.md`（Lead 负责），
+本文件不擅自修改契约。
+
+## 1. 可得模型 / 许可（一手来源：`docs/evolution/RELATED_WORK.md` §2.2）
+
+| 模型 | 许可 | 代码/权重可得性 | 本轮能否真跑 |
+| --- | --- | --- | --- |
+| AW-0 (arXiv:2610.30136) | 论文 **CC BY** | GitHub 仅见项目网站仓库（MIT），**未见权重/训练代码** | 否（无权重） |
+| DreamZero (arXiv:2602.15922) | 论文 CC BY；代码 **Apache-2.0** | 代码开放，14B 量级（B 级旁证） | 否（显存不足，本机无 CUDA） |
+| Cosmos Policy (arXiv:2601.16163) | **CC BY** | 需目标平台示范数据做后训练 | 否（无数据/无 GPU） |
+| LingBot-VA / 2.0 | **CC BY** | 权重/许可细节未逐一核实 | 否 |
+| WALL-WM (arXiv:2606.01955) | **CC BY-NC-ND**（禁商用/禁演绎） | — | **不得**纳入产品链路，只能作论文对照 |
+| Wall-OSS-0.5 (`wall-x`) | 代码 **Apache-2.0** | 基于 Qwen2.5-VL-3B；单卡微调 **≥48 GB VRAM**，CUDA 12.x + FlashAttention 2.8.3 | 否（本机 VRAM=0） |
+
+来源：`docs/evolution/RELATED_WORK.md:125-169`、`:199-202`、`:431-438`、`:465-466`。
+
+## 2. 本机不可行的量化理由
+
+| 项 | 实测/一手值 | 出处 |
+| --- | --- | --- |
+| CUDA GPU | **无**（`/dev/dxg` 存在但无 CUDA 驱动，OpenGL 由 Mesa llvmpipe 提供） | `BASELINE_AUDIT.md:42` |
+| 内存 | **15 GB** | `BASELINE_AUDIT.md:41` |
+| 单卡微调门槛 | **≥48 GB VRAM** | wall-x README（`RELATED_WORK.md:431`） |
+| 官方推理路径 | **CUDA 前向，未提供 CPU 路径** | `RELATED_WORK.md:432` |
+| DreamZero 规模 | 14B 量级 | `RELATED_WORK.md:147` |
+
+结论：不做"把 14B/3B 权重塞进 15 GB 无 GPU 机器"的表演；本轮的交付物是**接口 + 门 + 影子回放**，
+并把"真跑需要什么"写进 §7。
+
+## 3. 接口（`src/flexcell/flexcell_wam/`）
+
+### 3.1 Observation — 明确 frame / 时间戳 / 字段来源
+
+```python
+@dataclass(frozen=True)
+class Observation:
+    world: WorldSnapshot        # flexcell_safety.model（ground truth，不含模型自造感知）
+    instruction: str            # 调用方自然语言，非后端生成
+    frame: str = "world"        # 所有笛卡尔量所在坐标系；未知 frame 直接拒绝
+    captured_wall_s: float      # time.monotonic() 采样时刻（非 wall clock 日期）
+    source: Mapping[str, str]   # 逐字段来源，例如 world.objects/world.robot/instruction
+    schema_version: int = 1
+```
+
+`Observation.to_dict()` 是唯一跨进程（HTTP）表示，JSON 安全，且**先**校验：
+`WorldSnapshot.age_s <= max_age`、`captured_wall_s` 新鲜、frame 合法、instruction 非空。
+字段来源写进 `source`，例如：
+
+- `world.objects` → `flexcell_safety.model.WorldSnapshot.objects (SIMULATION_GROUND_TRUTH)`
+- `world.robot` → `WorldSnapshot.robot`（关节、EE pose、gripper）
+- `instruction` → 调用方文本（后端不得改写）
+
+### 3.2 ActionChunk — horizon / dt / representation / frame 显式
+
+```python
+@dataclass(frozen=True)
+class ActionChunk:
+    actions: tuple[WamAction, ...]
+    horizon: int            # 必须等于 len(actions)，不匹配即 WamContractError
+    dt_s: float             # 必须 > 0；每个 action 的 dt_s 必须与 chunk 一致
+    frame: str              # 默认笛卡尔 frame
+    source_backend: str     # 必填：谁产生的（shadow_fixture / mock_backend / http_adapter）
+    source_kind: str        # 必填：hand_written_fixture / mock_injected / http_response
+    instruction: str
+    created_wall_s: float
+    fixture_sha256: str     # shadow 回放时必带，用于证据链
+```
+
+`WamAction.representation` 是**显式枚举**，绝不按向量长度猜：
+
+| representation | 长度 | 含义 | 投影结果 |
+| --- | --- | --- | --- |
+| `eef_se3` | 7 | x,y,z + 单位四元数 | 允许（四元数须单位；朝向须接近 identity） |
+| `eef_se3_rpy` | 6 | x,y,z + roll,pitch,yaw | **REJECT `ERR_WAM_RPY_NOT_SUPPORTED`** |
+| `eef_delta_se3` | 7 | 世界系位移 + 旋转增量 | 允许（旋转增量必须为 0） |
+| `joint_positions` | 4 | joint1..4 | 允许，但必须带 `metadata.target_position` 做工作空间检查 |
+| `gripper_aperture` | 1 | 夹爪开合 | **REJECT `ERR_WAM_GRIPPER_REQUIRES_SKILL`** |
+
+**为什么 rpy 必须拒绝而不是"静默转四元数"**：OMX 只有 4 个 revolute joint + 1 个 prismatic 夹爪，
+没有腕部；把 rpy 当成可执行朝向就是伪造能力。同理，非 identity 朝向、非单位四元数、
+超出 0.392 m 可达半径的目标，全部是**类型化 REJECT**，不是 clamp、不是丢弃。
+
+### 3.3 WamBackend Protocol
+
+```python
+@runtime_checkable
+class WamBackend(Protocol):
+    def predict(self, observation: Observation, instruction: str) -> ActionChunk: ...
+    def capabilities(self) -> Mapping[str, object]: ...
+    def close(self) -> None: ...
+```
+
+三个实现：
+
+| 实现 | 来源 | 是否推理 | 行为 |
+| --- | --- | --- | --- |
+| `ShadowWamBackend` | 固定 fixture（见 §4） | **否**（`inference=False`, `model=None`） | 回放同一 chunk，带 `fixture_sha256` 与 disclaimer |
+| `MockWamBackend` | 可编程脚本 | **否** | 成功 / 失败 / 超时 / rpy / 越界 / 过期 / 自定义异常 |
+| `HttpWamBackend` | 显式 endpoint | **未声称**（`inference=False`, `verified_inference=False`） | 无 endpoint 构造即 `WamEndpointNotConfigured`；不重试伪造、不本地回退、不编造响应 |
+
+## 4. Shadow fixture（可复核）
+
+- 文件：`src/flexcell/flexcell_wam/fixture.py`
+- 名称：`shadow_omx_approach_v1`，horizon=3，dt=0.1 s，frame=`world`
+- **SHA-256 = `ddac8151dca3d12cfa7d18da83a27625d4edc48800fe0d438ecf0d53caf6adb8`**
+- 三个动作：`eef_se3` 接近位 (0.18, 0, 0.24) → `eef_delta_se3` 世界 -Z 0.06 m → `gripper_aperture` -0.011（关闭）
+- 每个动作带 `source`（`fixture:shadow_omx_approach_v1[i]:...`）与 `metadata.semantic`
+- 派生来源：`flexcell_safety/layout.json:zones.zone_1`、`week1.yaml:pick_server.approach_hover_m=0.22`、
+  `week1.yaml:pick_server.gripper_close_position=-0.011`
+
+复核命令：
+
+```bash
+PYTHONPATH=src/flexcell python3 scripts/wam/check_fixture.py
+PYTHONPATH=src/flexcell python3 scripts/wam/shadow_admit.py
+```
+
+## 5. 安全门：`AdmissionBridge`
+
+`src/flexcell/flexcell_wam/bridge.py` 不做执行，只做**逐动作准入**：
+
+1. **未知 backend** → `ERR_WAM_UNKNOWN_BACKEND`（stage=`backend`，安全层都不会被调用）；
+2. **过期** observation/chunk → `ERR_WAM_STALE`（stage=`freshness`）；
+3. **投影失败**（rpy / 非单位四元数 / 非 identity 朝向 / 越界 / 夹爪直令）→ 类型化 code（stage=`projection`）；
+4. 通过后构造冻结模型 `ActionRequest(capability="move_ee", resolved=..., backend="sim")`，
+   **只**调用 `SafetyLayer.admit()`；`REJECT_*` 原样落记录（stage=`safety`）；
+5. `on_allowed` 回调只对 ALLOW 的动作触发（测试里计数 = 2），**默认 None**：本包不派发任何动作。
+
+`bridge.py`/`backends.py`/`types.py`/`projection.py` 均不 import rclpy、`geometry_msgs`、
+`flexcell_interfaces`（`test/test_no_ros.py` 用 AST + 子进程双重断言）。
+
+## 6. 实测：Shadow → 现有 SafetyLayer 的 ALLOW / REJECT 明细
+
+命令：`PYTHONPATH=src/flexcell python3 scripts/wam/shadow_admit.py`（离线，无仿真/无 ROS 节点）。
+
+| # | capability | 结果 | code | stage | 检查 |
+| --- | --- | --- | --- | --- | --- |
+| 0 | `move_ee` | **ALLOW** | `OK` | `none` | 9/9 通过（workspace_box 目标 [0.18, 0, 0.24]；freshness age 0.05 s / revision 21；sim_only backend=`sim`；collision 无交；rate_limit 0 次） |
+| 1 | `move_ee` | **ALLOW** | `OK` | `none` | 9/9 通过（delta 后目标 [0.18, 0, 0.18]） |
+| 2 | — | **REJECT** | `ERR_WAM_GRIPPER_REQUIRES_SKILL` | `projection` | 夹爪直令不是可准入能力，须走 pick/place |
+
+`fixture_sha256 = ddac8151dca3d12cfa7d18da83a27625d4edc48800fe0d438ecf0d53caf6adb8`；
+`world_source = SIMULATION_GROUND_TRUTH`；证据为 `records[i].checks` 的逐项 (name, passed, observed, limit)。
+
+## 7. 若要真跑：Blocker 清单
+
+| # | Blocker | 量化门槛 | 现状 |
+| --- | --- | --- | --- |
+| B1 | 模型权重 | AW-0 无权重；DreamZero 需 14B 级显存；Wall-OSS-0.5 需 ≥48 GB VRAM | 本机 VRAM=0、15 GB RAM |
+| B2 | 推理运行时 | 官方仅 CUDA 前向；FlashAttention 需 GPU 编译 | WSL2 无 CUDA |
+| B3 | 观测适配器 | WAM 期望 RGB-D 视频流；本仓库只有 ground-truth WorldSnapshot + `/flexcell/camera` 桥 | 未接（本包只消费 ground truth） |
+| B4 | 动作空间 | 需目标平台示范数据后训练，且 26 维 padding 到 OMX 4+1 | 无数据、无映射训练 |
+| B5 | 6-DoF 朝向 | 需要腕部；OMX 只有 4 DOF | 硬件不存在 |
+| B6 | 许可 | WALL-WM 为 CC BY-NC-ND（禁商用/禁演绎） | 产品链路不可用 |
+| B7 | 独立评测 | 需要与 Baseline A 同协议的成功率/误差对照 | 本轮无真实推理，无法给数字 |
+
+## 8. 诚实边界（不要过度声称）
+
+1. **本轮没有任何真实 WAM 推理**；`ShadowWamBackend` 是固定回放，`MockWamBackend` 是故障注入器，
+   `HttpWamBackend` 只是适配器骨架（单测里用 mock 的 `urlopen`，未连真实服务）。
+2. 没有 WAM 成功率、没有与 Baseline 的对照、没有泛化性结论。
+3. `AdmissionBridge` 是**准入门**，不是执行器：它不派发 ROS goal，也不改变 `flexcell_agent` 的路径；
+   真接下游必须由 integrator 显式接线（`on_allowed` 留了钩子，默认关闭）。
+4. 沙箱/接口安全的表述仍是"能力边界"级别；本包没有新增对抗性安全保证。
+5. `ARCHITECTURE.md` 未定义 Backend 契约；本包复用 §3.2，不擅自扩大冻结接口。
+
+## 9. 测试与复现
+
+```bash
+PYTHONPATH=src/flexcell python3 -m pytest src/flexcell/flexcell_wam/test -q
+# 79 passed
+
+PYTHONPATH=src/flexcell python3 scripts/wam/check_fixture.py
+PYTHONPATH=src/flexcell python3 scripts/wam/shadow_admit.py
+```
+
+覆盖：契约/frame/horizon（`test_types.py`）、6-DoF→4-DoF 投影与 rpy 拒绝（`test_projection.py`）、
+三后端与 HTTP 失败语义（`test_backends.py`）、三种拒绝 + ALLOW 明细（`test_bridge.py`）、
+fixture hash 与"无 rclpy import"（`test_no_ros.py`）。

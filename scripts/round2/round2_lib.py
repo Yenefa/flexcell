@@ -524,3 +524,139 @@ def pair_table(rows) -> dict:
             "flags": row.get("flags"),
         }
     return table
+
+# ----------------------------------------------------- chain step preflight
+CHAIN_STEP_MAX_WORLD_AGE_S = 1.0
+CHAIN_STEP_CRITERIA = ("object_available", "target_not_already_satisfied",
+                       "object_outside_zone_body", "world_fresh",
+                       "revision_advanced", "safety_admitted", "step_index_valid")
+
+
+def _half_footprint(size) -> float:
+    try:
+        return math.hypot(float(size[0]), float(size[1])) / 2.0
+    except (TypeError, ValueError, IndexError):
+        return 0.0
+
+
+def preflight_chain_step(*, backend, layout, definition, safety, step_index,
+                         previous_revision=None, chain_start_positions=None,
+                         max_age_s=CHAIN_STEP_MAX_WORLD_AGE_S):
+    """Gate for chain step >= 2 (replaces live_program_run.preflight for those steps).
+
+    WHY THIS EXISTS
+    live_program_run.preflight() guards a FRESH episode, so it demands that the
+    step's object still sit at its frozen spawn pose (object_at_frozen_initial_pose,
+    <= 10 mm).  That is a property of the CHAIN START, not of every step: after
+    step 1 the arm has driven through the cell and may legitimately nudge the next
+    object.  Reusing the episode gate for step 2 refused T2/B and T2/C in window
+    W_R2WIN2 (target_box_b displaced > 10 mm by step 1) -- an experiment-design
+    error, not a robot failure, and therefore not capability evidence.
+
+    The chain keeps the strict gate ONCE, at the start (driver reset_world() +
+    preflight(), unchanged, including the <=10 mm canonical check).  For later
+    steps this function checks what an ongoing chain actually requires:
+
+      step_index_valid             step_index >= 2 (step 1 must use the driver gate)
+      object_available             the step's object is visible and usable
+      target_not_already_satisfied horizontal distance to the step's zone > tolerance
+      object_outside_zone_body     the object is not resting on its zone
+      world_fresh                  snapshot age within max_age_s
+      revision_advanced            world.revision > previous_revision (new sample)
+      safety_admitted              SafetyLayer.admit() allows this step's pick AND place
+
+    Recorded but NOT gated: displacement from the frozen spawn pose.  A displaced
+    object inside the workspace is legal for a chain; the number is kept as
+    evidence instead of being silently ignored.
+    """
+    tolerance = float(definition.get("tolerance_m") or 0.0)
+    centre = list(definition.get("zone_centre") or [])
+    frozen = list(definition.get("initial_position") or [])
+    report = {
+        "criteria": "chain_step",
+        "step_index": int(step_index),
+        "definition_sha256": definition.get("definition_sha256"),
+        "object": definition.get("object"),
+        "zone": definition.get("zone"),
+        "checks": {},
+        "observed": {},
+        "displacement_m": None,
+        "displacement_xy_m": None,
+        "displacement_gated": False,
+        "previous_revision": previous_revision,
+        "verdict": "INVALID_INFRA",
+        "reasons": [],
+    }
+    world = backend.snapshot() if backend is not None else None
+    if world is None:
+        report["reasons"] = ["no world snapshot (fail closed)"]
+        report["checks"] = {name: False for name in CHAIN_STEP_CRITERIA}
+        return report, None
+
+    obj = world.object(str(definition.get("object")))
+    observed = list(obj.position) if obj is not None else None
+    size = list(obj.size) if obj is not None else [0.0, 0.0, 0.0]
+    distance = dist_xy(observed, centre) if (observed and centre) else None
+    zone_body_m = tolerance + _half_footprint(size)
+    if observed and frozen:
+        report["displacement_m"] = round(math.dist(observed, frozen), 6)
+        report["displacement_xy_m"] = round(dist_xy(observed, frozen), 6)
+
+    checks = {
+        "step_index_valid": int(step_index) >= 2,
+        "object_available": bool(obj is not None and obj.available),
+        "target_not_already_satisfied": bool(distance is not None and distance > tolerance),
+        "object_outside_zone_body": bool(distance is not None and distance >= zone_body_m),
+        "world_fresh": bool(0.0 <= float(getattr(world, "age_s", 999.0)) <= float(max_age_s)),
+        "revision_advanced": (None if previous_revision is None
+                              else bool(int(getattr(world, "revision", -1))
+                                        > int(previous_revision))),
+    }
+
+    # Safety admission for THIS step's planned motions (duck-typed admit()).
+    admission = []
+    admitted = True
+    from flexcell_safety.model import ActionRequest  # local: keeps module import light
+    robot = getattr(world, "robot", None)
+    for capability, resolved in (
+            ("pick", {"object_name": definition.get("object")}),
+            ("place", {"object_name": definition.get("object"),
+                       "zone": definition.get("zone")})):
+        request = ActionRequest(capability=capability, resolved=dict(resolved),
+                                request_id="chain-step%d-%s" % (int(step_index), capability),
+                                program_id="chain-%s" % (definition.get("task_id"),),
+                                simulated_s=0.0, backend="sim")
+        try:
+            verdict = safety.admit(request, world, robot)
+            allowed = bool(getattr(verdict, "allowed", False))
+            admission.append({"capability": capability, "allowed": allowed,
+                              "code": str(getattr(verdict, "code", "")),
+                              "detail": str(getattr(verdict, "detail", "")),
+                              "failed_checks": [c.name for c in
+                                                (getattr(verdict, "checks", ()) or ())
+                                                if not getattr(c, "passed", True)]})
+        except Exception as exc:  # fail closed, never admit on an exception
+            allowed = False
+            admission.append({"capability": capability, "allowed": False,
+                              "code": "ADMIT_RAISED",
+                              "detail": "%s: %s" % (type(exc).__name__, exc),
+                              "failed_checks": []})
+        admitted = admitted and allowed
+    checks["safety_admitted"] = admitted
+
+    report["checks"] = checks
+    report["safety_admission"] = admission
+    report["observed"] = {
+        "position": observed,
+        "position_error_m": None if distance is None else round(distance, 6),
+        "distance_to_zone_centre_m": None if distance is None else round(distance, 6),
+        "zone_body_m": round(zone_body_m, 6),
+        "zone_centre_m": centre,
+        "frozen_initial_position": frozen,
+        "world_age_s": getattr(world, "age_s", None),
+        "world_revision": getattr(world, "revision", None),
+        "available": None if obj is None else bool(obj.available),
+    }
+    report["reasons"] = [name for name, ok in checks.items() if not ok]
+    report["verdict"] = "VALID" if not report["reasons"] else "INVALID_INFRA"
+    return report, world

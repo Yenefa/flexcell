@@ -79,3 +79,10 @@
 - 但 B/C 的 Verified Completion 只有 61.5%/66.7%——自报成功多于独立确认，这是本轮最重要的负面发现；
 - T2 链式 B/C 因冻结 preflight 拒绝而 PENDING；P4 复用无收益（NOT_DEMONSTRATED）。
 **判断**：LLM 程序 + 运行时修复在注入恢复上明显优于固定 FSM；但“自演化优于预定义重试”未被单变量隔离，不能宣称。
+
+## R6 — 追加验证 + WAM 适配器（2026-12-02 下午）
+
+**H6**：Round II 的 T3 结果能否归因于“自演化”而不是“普通重试”？
+**结果：不能。** 单变量消融（同 template 程序、同 seed、N=5）：no_retry 0/5、predefined_retry 4/5、evolution_repair 4/5；(b)(c) 最终程序 sha256 完全相同 → EVOLUTION_ADVANTAGE_NOT_DEMONSTRATED。
+**H7**：WAM 能否接进现有安全层而不破坏边界？**接口层面成立**：79 单测全绿，shadow chunk 经 SafetyLayer 全 ALLOW、夹爪直令 REJECT；但**没有任何真实 WAM 推理**（无 GPU/权重），仅适配器 + 回放。
+**环境**：长窗口后 gz-transport 会僵死；stop→start 恢复。
