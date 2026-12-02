@@ -36,6 +36,7 @@ import argparse
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -168,10 +169,12 @@ def episode_from_artifacts(trial_dir: Path):
 
 
 def recovery_record(*, task_id, arm, trial, seed, rounds, repair, regression,
-                    retained, rolled_back, stop_reason, tag="main") -> dict:
+                    retained, rolled_back, stop_reason, tag="main",
+                    elapsed_s=None) -> dict:
     return {
         "schema_version": 1,
         "tag": tag,
+        "elapsed_s": elapsed_s,
         "task_id": task_id, "arm": arm, "trial": trial, "seed": seed,
         "pair_id": L.trial_id(task_id, seed, trial),
         "created_at": L.iso_now(),
@@ -187,14 +190,17 @@ def recovery_record(*, task_id, arm, trial, seed, rounds, repair, regression,
 
 
 def recover(*, task_id, arm, trial, seed, out, max_repairs=1, llm=False,
-            timeout_s=420.0, tag="main") -> dict:
+            timeout_s=420.0, tag="main", base_spec=None) -> dict:
     """The real closed loop.  Every round is a driver run with the injection armed."""
     from flexcell_evolution.diagnose import diagnose
     from flexcell_evolution.propose import propose
     from flexcell_evolution.retain import SkillStore
     out = Path(out)
     rounds = []
-    spec = {"wall_s": 120.0, "max_calls": 40}
+    started_at = time.time()
+    spec = dict(base_spec or {"wall_s": 120.0, "max_calls": 40})
+    spec.setdefault("wall_s", 120.0)
+    spec.setdefault("max_calls", 40)
     author = "llm" if llm else "template"
     stop_reason = "max_repairs"
     current = run_round(task_id=task_id, arm=arm, seed=seed, trial=trial,
@@ -286,7 +292,8 @@ def recover(*, task_id, arm, trial, seed, out, max_repairs=1, llm=False,
     record = recovery_record(task_id=task_id, arm=arm, trial=trial, seed=seed,
                              rounds=rounds, repair=repair, regression=regression,
                              retained=retained, rolled_back=rolled_back,
-                             stop_reason=stop_reason, tag=tag)
+                             stop_reason=stop_reason, tag=tag,
+                             elapsed_s=round(time.time() - started_at, 1))
     L.write_json(out / "recovery.json", record)
     L.append_jsonl(out / "recovery_rows.jsonl", {
         "pair_id": record["pair_id"], "repair_class": repair["class"],
@@ -325,6 +332,8 @@ def export_window_row(window_out: Path, record: dict) -> dict:
     row["rolled_back"] = record["rolled_back"]
     row["qualification"] = "REAL_WINDOW"
     row["tag"] = record.get("tag", "main")
+    row["trial_dir"] = source_round.get("trial_dir")
+    row["wall_s"] = record.get("elapsed_s")
     row["counted_in_denominator"] = True
     row["recorded_at"] = L.iso_now()
     L.append_jsonl(window_out / "rows.jsonl", row)
@@ -448,6 +457,8 @@ def main(argv=None) -> int:
                         help="allow one LLM-authored round (needs FLEXCELL_LLM_ENDPOINT)")
     parser.add_argument("--timeout", type=float, default=420.0)
     parser.add_argument("--tag", default="main")
+    parser.add_argument("--base-spec", default="{}",
+                        help="base spec JSON the repair loop starts from")
     parser.add_argument("--window-out", type=Path, default=None,
                         help="window dir to append the canonical arm-C row to")
     parser.add_argument("--dry-run", action="store_true",
@@ -457,7 +468,8 @@ def main(argv=None) -> int:
         return dry_run(args.out, llm=args.llm)
     record = recover(task_id=args.task, arm=args.arm, trial=args.trial, seed=args.seed,
                      out=args.out, max_repairs=args.max_repairs, llm=args.llm,
-                     timeout_s=args.timeout, tag=args.tag)
+                     timeout_s=args.timeout, tag=args.tag,
+                     base_spec=(json.loads(args.base_spec) if args.base_spec else None))
     if args.window_out is not None:
         export_window_row(args.window_out, record)
     print(json.dumps({"pair_id": record["pair_id"],

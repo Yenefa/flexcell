@@ -39,6 +39,24 @@ import round2_lib as L  # noqa: E402
 QUAL_SYNTHETIC = "SYNTHETIC_DRY_RUN_NO_EVIDENCE"
 QUAL_REAL = "REAL_WINDOW"
 ENV_SCRIPT = "setup/104_mainline_env.sh"
+# Extra env scripts sourced (in order) after the mainline env, for the driver
+# subprocess only. Round IV: the routing-group model lives in
+# ~/.config/flexcell/group_model.sh; override with FLEXCELL_EXTRA_ENV_SCRIPTS
+# (colon separated) or set it to "" to disable.
+def _extra_env_scripts():
+    """Env scripts sourced after the mainline env, for the driver subprocess only."""
+    raw = os.environ.get(
+        "FLEXCELL_EXTRA_ENV_SCRIPTS",
+        os.path.expanduser("~/.config/flexcell/group_model.sh"))
+    found = []
+    for part in str(raw).split(":"):
+        candidate = os.path.expanduser(part.strip())
+        if candidate and os.path.exists(candidate):
+            found.append(candidate)
+    return tuple(found)
+
+
+EXTRA_ENV_SCRIPTS = _extra_env_scripts()
 MOTION = ("pick", "place", "move_ee")
 
 
@@ -63,13 +81,17 @@ def baseline_env() -> dict:
         "FLEXCELL_LLM_MODEL": os.environ.get("FLEXCELL_LLM_MODEL", ""),
         "cwd": str(L.ROOT),
         "env_script": ENV_SCRIPT,
+        "extra_env_scripts": list(EXTRA_ENV_SCRIPTS),
     }
 
 
 def bash_command(argv) -> str:
-    """Source the mainline env, then exec exactly argv (quoted, no shell drift)."""
-    return "source %s >/dev/null 2>&1 && exec %s" % (
-        shlex.quote(ENV_SCRIPT), " ".join(shlex.quote(str(a)) for a in argv))
+    """Source the mainline env (+ extra env scripts), then exec exactly argv."""
+    sources = " && ".join("source %s >/dev/null 2>&1"
+                          % shlex.quote(os.path.expanduser(path))
+                          for path in (ENV_SCRIPT,) + EXTRA_ENV_SCRIPTS)
+    return "%s && exec %s" % (
+        sources, " ".join(shlex.quote(str(a)) for a in argv))
 
 
 def run_subprocess(argv, *, cwd, timeout_s, log_prefix: Path):
@@ -194,6 +216,25 @@ def _write_trial_manifest(td: Path, payload: dict) -> Path:
     return L.write_json(td / "trial.json", payload)
 
 
+def reset_with_retry(layout, *, attempts=3, settle_s=6.0):
+    """Reset the world, retrying a flaky admin reset (harness robustness only).
+
+    Measured 2026-12-03 (shift 4): flexcell_admin.py reset intermittently exits 1
+    with "missing canonical pose" while the task FSM is still finishing the
+    previous program; the retry a few seconds later succeeds.  This retries the
+    RESET step, not a trial: the trial is judged once, on the report returned.
+    """
+    report = LPR.reset_world(layout)
+    tries = 1
+    while not report.get("ok") and tries < attempts:
+        time.sleep(settle_s)
+        report = LPR.reset_world(layout)
+        tries += 1
+    report = dict(report)
+    report["reset_attempts"] = tries
+    return report
+
+
 def run_arm_a(*, task, definition, arm, trial, seed, out_dir, timeout_s):
     """Arm A: the shipped static FSM, gated by the driver's reset+preflight and
     by a SafetyLayer admission mirror.  No program, no independent per-call
@@ -228,7 +269,7 @@ def run_arm_a(*, task, definition, arm, trial, seed, out_dir, timeout_s):
         return {"verdict": verdict, "manifest": manifest, "exit_code": 0}
 
     with RosSession() as backend:
-        reset_report = LPR.reset_world(layout)
+        reset_report = reset_with_retry(layout)
         report, world = LPR.preflight(backend, layout, definition, reset_report)
         L.write_json(td / "preflight.json", report)
         manifest["reset"] = {k: reset_report.get(k) for k in
@@ -593,7 +634,7 @@ def run_literal_source(*, task, definition, arm, trial, seed, out_dir, timeout_s
         "reset_scope": "trial_start", "env": baseline_env(), "started_at": L.iso_now(),
     }
     with RosSession() as backend:
-        reset_report = LPR.reset_world(layout)
+        reset_report = reset_with_retry(layout)
         manifest["reset"] = {k: reset_report.get(k) for k in
                              ("ok", "scene_cleared", "arm_home", "carry_disengaged",
                               "reobserved", "elapsed_s")}
@@ -945,6 +986,59 @@ def _assemble_episode(*, LPR, task_id, arm, source, broker, timeout_s, program_i
     return episode, calls, result
 
 
+# Round III (T2 chain): each step gets a ONE-OBJECT instruction and the arm returns
+# to a safe intermediate pose between steps.  Round II failed for two reasons that
+# were execution defects, not judgement defects:
+#   (1) both steps received the whole-chain instruction, so the LLM step-1 program
+#       sometimes placed BOTH objects and step 2's gate then refused it
+#       (target_not_already_satisfied);
+#   (2) no return-to-home between steps, so step 2 was authored/executed from the
+#       step-1 end pose and its pick returned ERR_MOTION_FAILED.
+HOME_POSE = (0.20, 0.0, 0.25, 0.0, 0.0, 0.0, 1.0)
+
+
+def step_instruction(object_name, zone) -> str:
+    """Step-scoped instruction: exactly one object and one zone."""
+    return ("把 %s 放到 %s，并确认它确实在 %s；这一步只处理 %s。"
+            % (object_name, zone, zone, object_name))
+
+
+def _return_home(*, backend, safety, record_dir, pose=HOME_POSE, profile="demo_slow"):
+    """Move the EE to the safe intermediate pose THROUGH broker + SafetyLayer.
+
+    Issued as a move_ee capability call, so SafetyLayer.admit() (workspace box,
+    collision sweep, freshness, deadline, rate limit) gates it and
+    SafetyLayer.verify('pose_reached') judges it -- the same gate every other
+    motion goes through.  A failure is recorded, never swallowed.
+    """
+    from flexcell_agent.broker import Broker
+    from flexcell_agent.capabilities import CapabilityCall
+    params = {"x": pose[0], "y": pose[1], "z": pose[2],
+              "qx": pose[3], "qy": pose[4], "qz": pose[5], "qw": pose[6],
+              "profile": profile}
+    broker = Broker(safety=safety, backend=backend, program_id="chain-return-home")
+    result = broker.call(CapabilityCall(name="move_ee", params=params,
+                                       request_id="return-home"))
+    record = broker.last_record
+    world = backend.snapshot()
+    out = {
+        "requested_pose": list(pose), "params": params,
+        "status": getattr(result, "status", ""),
+        "error_name": getattr(result, "error_name", ""),
+        "ok": bool(getattr(result, "ok", False)),
+        "accepted": bool(getattr(record, "accepted", False)),
+        "executed": bool(getattr(record, "executed", False)),
+        "verified": bool(getattr(record, "verified", False)),
+        "safety_code": str(getattr(record, "verdict_code", "")),
+        "verification": [dict(item) for item in
+                         (getattr(record, "verification", ()) or ())],
+        "world_revision": getattr(world, "revision", None) if world is not None else None,
+        "world_age_s": getattr(world, "age_s", None) if world is not None else None,
+    }
+    L.write_json(Path(record_dir) / "return_home.json", out)
+    return out
+
+
 def run_chain_inprocess(*, task, arm, trial, seed, out_dir, author, spec_payload, timeout_s,
                         definition=None):
     """T2 for arms B/C: one reset, then two driver-authored episodes in a row.
@@ -980,14 +1074,17 @@ def run_chain_inprocess(*, task, arm, trial, seed, out_dir, author, spec_payload
     }
     step_facts = []
     chain_start_revision = None
+    revision_after_home = None
     chain_start_positions = {}
     with RosSession() as backend:
-        reset_report = LPR.reset_world(layout)
+        reset_report = reset_with_retry(layout)
         manifest["reset"] = {k: reset_report.get(k) for k in
                              ("ok", "scene_cleared", "arm_home", "carry_disengaged",
                               "reobserved", "elapsed_s")}
         for index, (object_name, zone) in enumerate(steps_def, start=1):
-            definition = LPR.task_definition(task["id"], task["instruction"], object_name,
+            # Step-scoped instruction (round III fix 1): one object, one zone.
+            instruction = step_instruction(object_name, zone)
+            definition = LPR.task_definition(task["id"], instruction, object_name,
                                              zone, layout, seed)
             step_dir = td / ("step%d" % index)
             step_dir.mkdir(parents=True, exist_ok=True)
@@ -1008,16 +1105,37 @@ def run_chain_inprocess(*, task, arm, trial, seed, out_dir, author, spec_payload
                 # round2_lib.preflight_chain_step and ROUND2_CHAIN_FIX.md.
                 report, world = L.preflight_chain_step(
                     backend=backend, layout=layout, definition=definition, safety=safety,
-                    step_index=index, previous_revision=chain_start_revision,
+                    step_index=index,
+                    # Gate on a NEW sample since the CHAIN START. Using the
+                    # post-home revision would reject a perfectly fresh sample
+                    # whenever nothing observable changed during the home move
+                    # (the first W_R2WIN4 attempt failed exactly that way:
+                    # revision_advanced=false with revision==after_home).
+                    previous_revision=chain_start_revision,
                     chain_start_positions=chain_start_positions)
+                if revision_after_home is not None:
+                    report["revision_after_home"] = revision_after_home
+                    step_revision = (report.get("observed") or {}).get("world_revision")
+                    report["revision_delta_since_home"] = (
+                        None if step_revision is None
+                        else int(step_revision) - int(revision_after_home))
+                    report["revision_gate"] = ("gated: world.revision > chain_start_revision; "
+                                               "the post-home revision is recorded, not gated")
             L.write_json(step_dir / "preflight.json", report)
             if report["verdict"] != "VALID":
                 verdict = L.judge(task=task, definition=definition, arm=arm, trial=trial,
                                   seed=seed,
                                   evidence={"preflight_verdict": report["verdict"]})
                 L.write_json(td / "verdict.json", verdict)
-                manifest.update({"outcome": "INVALID_INFRA", "preflight": report["verdict"],
-                                 "reasons": report["reasons"]})
+                manifest.update({
+                    "outcome": "INVALID_INFRA", "preflight": report["verdict"],
+                    "reasons": report["reasons"],
+                    "failed_step": index, "failed_step_preflight": report,
+                    "chain_start_revision": chain_start_revision,
+                    "revision_after_home": revision_after_home,
+                    "step_instructions": [step_instruction(o, z) for o, z in steps_def],
+                    "instruction_scope": "step (round III: one object + one zone per step)",
+                    "parent_chain_instruction": task["instruction"]})
                 _write_trial_manifest(td, manifest)
                 return {"verdict": verdict, "manifest": manifest, "exit_code": 2}
             # Same as live_program_run.main(): the step's object/zone are explicit in
@@ -1035,7 +1153,7 @@ def run_chain_inprocess(*, task, arm, trial, seed, out_dir, author, spec_payload
             author_spec["object_names"] = [object_name]
             author_spec["zones"] = [zone]
             author_spec["zone_names"] = [zone]
-            source, provenance = LPR.author_program(author, task["instruction"], world,
+            source, provenance = LPR.author_program(author, instruction, world,
                                                     author_spec, layout)
             broker = Broker(safety=safety, backend=backend,
                             program_id="%s-step%d" % (task["id"], index))
@@ -1050,8 +1168,18 @@ def run_chain_inprocess(*, task, arm, trial, seed, out_dir, author, spec_payload
                                            world_after=after, tolerance_m=None)
             after_pos = (list(after.object(object_name).position)
                          if after is not None and after.object(object_name) else None)
+            if index == 1:
+                # Round III fix 2: safe intermediate pose BETWEEN steps, through
+                # broker + SafetyLayer (admission + pose_reached verification).
+                home = _return_home(backend=backend, safety=safety,
+                                    record_dir=step_dir)
+                manifest["return_home"] = home
+                manifest["return_home_pose"] = list(HOME_POSE)
+                if home.get("world_revision") is not None:
+                    revision_after_home = int(home["world_revision"])
             step_facts.append({
                 "object": object_name, "zone": zone,
+                "instruction": instruction,
                 "success": bool(episode.independent_success),
                 "safety_verified": bool(safety_outcome.verified),
                 "safety_measured": dict(safety_outcome.measured),
@@ -1089,9 +1217,14 @@ def run_chain_inprocess(*, task, arm, trial, seed, out_dir, author, spec_payload
                      "author_spec_per_step": {"object": step_facts[-1]["object"],
                                               "zone": step_facts[-1]["zone"]},
                      "chain_start_revision": chain_start_revision,
+                     "revision_after_home": revision_after_home,
+                     "step_instructions": [s.get("instruction") for s in step_facts],
+                     "instruction_scope": "step (round III: one object + one zone per step)",
+                     "parent_chain_instruction": task["instruction"],
                      "chain_start_positions": chain_start_positions,
                      "step_criteria": [
                          {"step": i + 1, "object": s["object"], "zone": s["zone"],
+                          "instruction": s.get("instruction"),
                           "preflight_criteria": s.get("preflight_criteria"),
                           "verdict": s["preflight"],
                           "displacement_m": s.get("displacement_m")}
@@ -1197,6 +1330,10 @@ def main(argv=None) -> int:
     }
     row = L.pair_row(verdict, artifacts)
     row["elapsed_s"] = round(time.time() - started, 3)
+    steps = manifest.get("steps") or []
+    row["wall_s"] = (steps[-1].get("wall_s") if steps
+                     else manifest.get("wall_s"))
+    row["trial_dir"] = str(td)
     row["qualification"] = manifest.get("qualification")
     row["synthetic"] = bool(manifest.get("synthetic"))
     row["counted_in_denominator"] = bool(verdict.get("counted_in_denominator", True))
