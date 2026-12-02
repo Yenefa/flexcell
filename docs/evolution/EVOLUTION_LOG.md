@@ -101,6 +101,6 @@
 
 ## R9 — Round IV：路由组模型接入（2026-12-03 凌晨）
 
-**H11**：路由组  能否作为 LLM author 与 action-chunk proposer 的真实后端？**能**：author 一次 6,700 tokens 生成合法程序；action-chunk 797 tokens/5.03s 返回 2 路点。
-**边界**：action-chunk 不是 WAM（），不得报 WAM 成功率。
+**H11**：路由组 group/group 能否作为 LLM author 与 action-chunk proposer 的真实后端？**能**：author 一次 6,700 tokens 生成合法程序；action-chunk 797 tokens / 5.03 s 返回 2 路点。
+**边界**：action-chunk 不是 WAM（is_world_action_model=False），不得报 WAM 成功率。
 **进行中**：五小时班次用 group/group 跑 T1/T2/T3/T4 的 B/C 窗口，04:45 自动关栈。
