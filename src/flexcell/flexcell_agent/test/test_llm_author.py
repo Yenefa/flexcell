@@ -571,3 +571,18 @@ def test_the_retry_branch_really_retries_after_a_failed_grasp(broker, backend):
     assert names.count('place') == 1
     assert names.count('observe') >= 2               # re-observed before the retry
     assert result.state['attempt'] == 2
+
+
+def test_extract_program_skips_leading_prose():
+    from flexcell_agent.llm_author import extract_program
+    text = "Here is the program:\n\nimport math\nMAX = 3\nctx.state[\"x\"] = 1\n"
+    program, kind = extract_program(text)
+    assert program.startswith("import math"), program[:60]
+    assert "Here is" not in program
+
+
+def test_extract_program_keeps_plain_source():
+    from flexcell_agent.llm_author import extract_program
+    text = "import math\nctx.state[\"x\"] = 1\n"
+    program, kind = extract_program(text)
+    assert program.startswith("import math")

@@ -465,7 +465,37 @@ def extract_program(content: str, *, depth: int = 0) -> Tuple[str, str]:
             if body:
                 program, kind = extract_program(body, depth=depth + 1)
                 return program, ('fenced.' + kind if kind and kind != 'raw' else 'fenced')
-    return text, 'raw'
+    return _slice_after_prose(text), 'raw'
+
+
+def _slice_after_prose(text: str) -> str:
+    """Drop a chatty preamble before a code block the fence marker missed.
+
+    Measured 2026-12-03: group/group sometimes answers "Here is the program:"
+    followed by bare source (no fence). The AST gate must still judge the code;
+    this only removes the prose, it never repairs a statement.
+    """
+    lines = text.splitlines()
+    for index in range(1, min(len(lines), 40)):
+        raw_line = lines[index]
+        line = raw_line.strip()
+        previous = lines[index - 1].strip()
+        if not line or raw_line[:1].isspace() or not _CODE_START.match(line):
+            continue
+        if previous and not previous.endswith(":"):
+            continue
+        prefix = lines[:index]
+        if any(("ctx." in item) or _CODE_START.match(item.strip())
+               for item in prefix):
+            continue
+        candidate = chr(10).join(lines[index:]).strip()
+        if "ctx." in candidate:
+            return candidate
+    return text
+
+
+_CODE_START = __import__("re").compile(
+    r"^(import\s|from\s+\S+\s+import\s|def\s|class\s|[A-Z][A-Z0-9_]*\s*=|ctx\.)")
 
 
 # ---------------------------------------------------------------------------

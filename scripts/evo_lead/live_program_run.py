@@ -179,7 +179,7 @@ def to_call_record(seq, call):
     )
 
 
-def author_program(author_mode, instruction, world, spec, layout):
+def author_program(author_mode, instruction, world, spec, layout, out_dir=None):
     """Return (source, provenance). A failed LLM author is a hard error."""
     if author_mode == "llm":
         from flexcell_agent.llm_author import LLMProgramAuthor  # noqa: WPS433
@@ -190,8 +190,18 @@ def author_program(author_mode, instruction, world, spec, layout):
         result = author.author_result(instruction, world, spec=spec)
         if not result.ok or not result.source:
             error = dict(result.error or {})
-            raise SystemExit("LLM_AUTHOR_FAILED: %s %s"
-                             % (error.get("code", "UNKNOWN"), error.get("detail", "")))
+            attempts = list((result.provenance or {}).get("attempts") or [])
+            if out_dir is not None:
+                fail_dir = Path(out_dir)
+                fail_dir.mkdir(parents=True, exist_ok=True)
+                (fail_dir / "llm_failure.json").write_text(json.dumps({
+                    "error": error,
+                    "attempts": attempts,
+                    "model": (result.provenance or {}).get("model"),
+                }, ensure_ascii=False, indent=2), encoding="utf-8")
+            raise SystemExit("LLM_AUTHOR_FAILED: %s %s attempts=%d"
+                             % (error.get("code", "UNKNOWN"),
+                                error.get("detail", ""), len(attempts)))
         source = result.source
         provenance = result.to_dict(include_prompt=False)
         provenance.pop("source", None)
@@ -305,7 +315,7 @@ def main():
         author_spec = dict(spec)
         author_spec.setdefault("object", args.object)
         author_spec.setdefault("zone", args.zone)
-        source, provenance = author_program(args.author, args.instruction, world, author_spec, layout)
+        source, provenance = author_program(args.author, args.instruction, world, author_spec, layout, out_dir=args.out)
         episode.source = source
         episode.source_sha256 = source_digest(source)
         episode.author_mode = str(provenance.get("mode", args.author))
