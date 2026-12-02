@@ -155,3 +155,48 @@ T2/B/C PENDING 原因：链式第一步后 `target_box_b` 被推动 >10 mm，第
 - **本轮没有任何真实 WAM 推理**：没有模型权重、没有 GPU（VRAM=0）、没有成功率或泛化结论。
 - 上面是**接口/安全门/执行链路**的实测；fixture 是手写的，不代表任何模型行为。
 - 真跑 WAM 的 Blocker：DreamZero 14B / Wall-OSS 微调 ≥48 GB VRAM；本机 15 GB RAM、无 CUDA。
+
+---
+
+## 12. Round III（2026-12-02 夜间）：多步链打通、WAM hybrid、栈健康守卫
+
+### 12.1 T2 多步链：两条执行缺陷修好，三个 arm 首次都有配对样本
+
+修的是执行，不是判据：① 每步 step-scoped instruction（不再把整条链给第一步）；② 步间回安全中间位 `move_ee → (0.20, 0.0, 0.25)`，经 `SafetyLayer.admit` + `verify(pose_reached)`（实测 6.26 mm ≤ 20 mm）。
+
+| arm | n | success | TSR | 判据 |
+| --- | --- | --- | --- | --- |
+| A（FSM `/run_demo`） | 5 | 5 | 100% | CHAIN_VERIFIED×5 |
+| B（LLM 程序链） | 5 | 4 | 80% | CHAIN_VERIFIED×4、CHAIN_STEP_FAILED×1 |
+| C（LLM + 修复闭环） | 5 | 5 | 100% | CHAIN_VERIFIED×5 |
+
+唯一失败 B/T2-t01 是物理抓取：step2 `pick` 返回 `ERR_GRASP_FAILED`，pick.jsonl 原文 `rise=0.028m < 0.030m`（差 2 mm），相邻尝试 -0.003 / 0.027 m。未放宽判据。
+第一轮 tag=round3 因 `revision_advanced` 基准接错（链首 revision 被拿去比回家后的 revision）全判 INVALID_INFRA；行保留，修正后 tag=round3b 重跑。
+
+### 12.2 合并后 A/B/C（R5，T1/T2/T3/T4 × 5）
+
+| arm | n | success | TSR | VCR | FRR |
+| --- | --- | --- | --- | --- | --- |
+| A | 20（valid 15） | 10 | 66.7% | 100% | 0% |
+| B | 20 | 17 | 85.0% | 70.6% | 25% |
+| C | 20 | 20 | 100% | 75% | 25% |
+
+口径：T4 负向控制对 B/C 计 success（成功拒绝自报），A 的 5 次为 expressibility 不计分母；T2 取 W_R2WIN4，其余沿用 W_R2WIN2。n=5/格，仍是先导样本，不做显著性声明。
+B/C 的 VCR 仍显著低于 TSR（70.6%/75%）：自报成功多于独立确认，这是本轮最稳定的负面发现。
+
+### 12.3 WAM hybrid：动作块 + 经典技能共用一道安全门
+
+`scripts/wam/hybrid_shadow_pick_place.py`：手写 fixture（`is_model_inference=false`）的两条 `move_ee` 经 `AdmissionBridge` → `SafetyLayer.admit` 执行（实测误差 2.80 mm / 6.71 mm），夹爪直令被拒；随后 `pick → place → verify_at` 同一 broker 完成，最终 `object_at_zone` 误差 10.83 mm，`independent_success=true`。
+关键契约：**每个动作前重新观测并重新实例化 chunk**；整块一次预测的 chunk 在第一个动作后会被 `ERR_WAM_STALE` 正确拒绝（前面 live_shadow_exec 已实测该拒绝）。
+仍然**没有任何真实 WAM 推理**：fixture 是手写的，无权重、无 GPU。
+
+### 12.4 栈健康守卫（工程演化）
+
+`scripts/evo_lead/stack_guard.py`：独立探测 `flexcell_admin health` + `gz model --list`，分类 HEALTHY / GZ_TRANSPORT_WEDGED / STACK_DOWN / DEGRADED；`--repair` 才重启**本地仿真栈**（无硬件路径），4 个离线单测通过，实测在线栈返回 HEALTHY。
+
+### 12.5 本轮仍未证明
+
+1. C 的 100% vs B 85% 不是显著性结论（n=5/格）；T3 才是二者差异的主要来源。
+2. 自演化仍未与“预定义重试”分离出成功增益（R2 单变量消融：两者最终程序 hash 相同、4/5 vs 4/5）。
+3. VCR 差距说明独立验证仍在持续抓到自报过度乐观。
+4. WAM 只是接口与执行链路；模型能力未验证。

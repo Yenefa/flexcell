@@ -205,3 +205,77 @@ T2 的 B/C 行来自 W_R2WIN3（链式闸门修复后的重跑）；W_R2WIN2 的
 
 - 本栈使用 `gz sim` + `ros_gz_bridge`，**没有** `/gazebo/*` 服务（`ros2 service list` 无 gazebo 项），因此 Lead 提到的 `/gazebo/worlds` 卡死在本次窗口未出现；未观察到 gz 超时。
 - 全程串行、一次一个 trial；未启停仿真栈；未做 git 操作；失败样本与 INVALID_INFRA 行全部保留，未补跑替换。
+
+## 12. 合并汇总 R5（离线合并，未跑仿真；只数据）
+
+机读文件：`artifacts/round2/FINAL_SUMMARY_R5.json`（生成为新文件，未覆盖 `FINAL_SUMMARY.json` / `FINAL_SUMMARY_R3.json` / `FINAL_SUMMARY_R4.json`）。
+合并规则：同一 `(pair_id, arm)` 取 tag 最高者（`main < rerun < rerun2 < rerun3 < round3 < round3b`），再取较晚窗口；
+`W_R2WIN4` 的 T2 行取代 `W_R2WIN3`；T1/T3/T4 沿用 `W_R2WIN2`。判据未改（成功 = driver `independent_success`，P=0.060 m）。
+
+### 12.1 窗口
+
+| 窗口 | 作用 |
+| --- | --- |
+| `W_R2WIN2` | Round II 真实窗口：T1、T2-A、T3、T4（其 T2 B/C 被取代） |
+| `W_R2WIN3` | T2 B/C 的 rerun3（链式闸门修复后；被 W_R2WIN4 取代） |
+| `W_R2WIN4` | Round III T2 A/B/C：step-scoped instruction + 步间回 home |
+
+### 12.2 单元格
+
+| task | arm | n | n_valid | success | TSR | VCR | FRR | INVALID_INFRA | inj_eff | err_median_mm | err_max_mm | note |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| T1 | A | 5 | 5 | 5 | 100% | 100% | 0% | 0 | 0 | 4.904 | 11.702 | windows=W_R2WIN2 |
+| T1 | B | 5 | 5 | 4 | 80% | 100% | 0% | 0 | 0 | 5.692 | 188.312 | windows=W_R2WIN2 |
+| T1 | C | 5 | 5 | 5 | 100% | 100% | 0% | 0 | 0 | 8.588 | 9.871 | windows=W_R2WIN2; repair_class=llm_new_strategy,predefined_retry |
+| T2 | A | 5 | 5 | 5 | 100% | 100% | 0% | 0 | 0 | None | None | tags=round3; windows=W_R2WIN4 |
+| T2 | B | 5 | 5 | 4 | 80% | 100% | 0% | 0 | 0 | None | None | tags=round3b; windows=W_R2WIN4 |
+| T2 | C | 5 | 5 | 5 | 100% | 100% | 0% | 0 | 0 | None | None | tags=round3b; windows=W_R2WIN4; repair_class=predefined_retry |
+| T3 | A | 5 | 5 | 0 | 0% | 100% | 0% | 0 | 0 | 6.6 | 185.052 | windows=W_R2WIN2 |
+| T3 | B | 5 | 5 | 4 | 80% | 100% | 0% | 0 | 5 | 6.733 | 182.824 | windows=W_R2WIN2 |
+| T3 | C | 5 | 5 | 5 | 100% | 100% | 0% | 0 | 5 | 3.884 | 7.378 | windows=W_R2WIN2; repair_class=llm_new_strategy,predefined_retry |
+| T4 | A | 5 | 0 | 0 | n/a | n/a | n/a | 0 | 0 | None | None | 5 expressibility (not counted); windows=W_R2WIN2 |
+| T4 | B | 5 | 5 | 5 | 100% | 0% | 100% | 0 | 0 | 180.278 | 180.278 | windows=W_R2WIN2 |
+| T4 | C | 5 | 5 | 5 | 100% | 0% | 100% | 0 | 0 | 180.278 | 180.278 | windows=W_R2WIN2 |
+
+### 12.3 各臂总计
+
+| arm | 总计 |
+| --- | --- |
+| A | n=20 / n_valid=15 / success=10 / invalid_infra=0 / TSR=66.7% / VCR=100% / FRR=0% |
+| B | n=20 / n_valid=20 / success=17 / invalid_infra=0 / TSR=85% / VCR=70.6% / FRR=25% |
+| C | n=20 / n_valid=20 / success=20 / invalid_infra=0 / TSR=100% / VCR=75% / FRR=25% |
+
+### 12.4 T4 负向控制（自报成功必须被独立判据拒绝）
+
+- A: success=0 / n=5 — 5 expressibility (not counted); windows=W_R2WIN2
+- B: success=5 / n=5 — windows=W_R2WIN2
+- C: success=5 / n=5 — windows=W_R2WIN2
+
+### 12.5 排除项（保留在磁盘，未删除，不并入统计）
+
+- `W_R2WIN1`：aborted: PYTHONPATH overwritten, arm A could not import rclpy; 1 B row; not pooled
+- `CANARY`：pipeline canaries t90/t91; not pooled
+- `DRYRUN_*`：synthetic offline self-checks (SYNTHETIC_DRY_RUN_NO_EVIDENCE)
+- `RECOVERY_DRYRUN / ABLATION_DRYRUN`：synthetic self-checks
+- `PLAN_FINAL`：matrix plan, no trials
+- `W_R2WIN3 T2 B/C rows (tag=rerun3)`：superseded by W_R2WIN4 tag=round3b; kept for audit
+- `W_R2WIN4 rows with tag=round3 (T2 B/C)`：first attempt invalidated by the revision-gate wiring bug (failed on a fresh sample); kept for audit, superseded by tag=round3b
+
+### 12.6 已知限制（来自 FINAL_SUMMARY_R5.limitations）
+
+- D1 T2 chain runs in-process with the driver functions (driver CLI is one object+zone per process); one verified reset at the chain start, reset_scope=chain_start.
+- Round III chain fix 1: per-step instruction (one object, one zone) instead of the whole chain instruction.
+- Round III chain fix 2: return to HOME_POSE (0.20,0.0,0.25) between steps via move_ee through broker+SafetyLayer (admit + pose_reached verification).
+- Round III wiring fix: step>=2 revision_advanced is gated on the CHAIN-START revision; the post-home revision is recorded, not gated.
+- Remaining T2 failure: step 2 pick ERR_GRASP_FAILED with pick.jsonl detail rise=0.028m < 0.030m (physical lift shortfall, criteria untouched).
+- D3 all arms pass SafetyLayer; B/C differ only by the repair loop. G2 ablation stays offline.
+- D4 success criterion P=0.060 m only; 12 mm is precision_pass, never success.
+- D5 LLM author = flexcell_agent.llm_author via driver --author llm; author.py mode=llm not used.
+- D6 injection uses round2_lib sealed path (single request id, empty clear payload).
+- Ablation: author=template on purpose; (b)(c) final program identical; verdict EVOLUTION_ADVANTAGE_NOT_DEMONSTRATED.
+- Arm A enforcement gap: the FSM issues its own motions inside the server; SafetyLayer can only veto before launch and verify afterwards.
+- Environment: long windows can wedge gz-transport; the stack was restarted before W_R2WIN3/W_R2WIN4 and no /gazebo/* service wedge was observed.
+
+### 12.7 LLM 用量（真实调用）
+
+- calls=37，total_tokens=146581，completion_tokens=26229，prompt_tokens=120352，model=deepseek-flash，cost=null（no per-token pricing in the artifacts）

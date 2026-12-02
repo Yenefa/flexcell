@@ -92,3 +92,9 @@
 **H8**：WAM 动作块能否经独立安全层安全地驱动真实（仿真）机械臂？**链路成立**：shadow fixture 两条 move_ee 经 admit→broker→MoveToPose 执行并实测通过（7.35/6.99 mm），夹爪直令与陈旧块被拒。
 **修复**：RosBackend 的 expected_world_revision 默认发 0（部署的 MoveToPose 世界门关闭，否则每次都 ERR_STALE_WORLD）；freshness 仍由安全层把关，179 tests 全绿。
 **边界**：仍无任何真实 WAM 推理。
+
+## R8 — Round III：T2 多步链打通 + WAM hybrid + 栈守卫（2026-12-02 夜）
+
+**H9**：T2 的失败是判据问题还是执行问题？**执行问题**：step-scoped instruction + 步间回安全位后，A 5/5、B 4/5、C 5/5；B 的唯一失败是物理抬升 28mm<30mm。
+**H10**：WAM 动作块能否与经典技能共用一道安全门完成抓放？**能**：hybrid shadow 两条 move_ee 经 admit 执行（2.80/6.71 mm），pick/place/verify 通过（10.83 mm）。仍非模型推理。
+**工程**：stack_guard 分类/修复 gz-transport 僵死，4 单测 + 在线 HEALTHY。

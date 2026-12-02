@@ -1,0 +1,188 @@
+{
+  "cells": [
+    {
+      "arm": "A",
+      "bases": {
+        "CHAIN_VERIFIED": 5
+      },
+      "invalid_infra": 0,
+      "n": 5,
+      "n_valid": 5,
+      "success": 5,
+      "tags": [
+        "round3"
+      ],
+      "trials": [
+        {
+          "basis": "CHAIN_VERIFIED",
+          "repair_class": null,
+          "success": true,
+          "tag": "round3",
+          "trial": 1
+        },
+        {
+          "basis": "CHAIN_VERIFIED",
+          "repair_class": null,
+          "success": true,
+          "tag": "round3",
+          "trial": 2
+        },
+        {
+          "basis": "CHAIN_VERIFIED",
+          "repair_class": null,
+          "success": true,
+          "tag": "round3",
+          "trial": 3
+        },
+        {
+          "basis": "CHAIN_VERIFIED",
+          "repair_class": null,
+          "success": true,
+          "tag": "round3",
+          "trial": 4
+        },
+        {
+          "basis": "CHAIN_VERIFIED",
+          "repair_class": null,
+          "success": true,
+          "tag": "round3",
+          "trial": 5
+        }
+      ],
+      "tsr": 100.0
+    },
+    {
+      "arm": "B",
+      "bases": {
+        "CHAIN_STEP_FAILED": 1,
+        "CHAIN_VERIFIED": 4
+      },
+      "invalid_infra": 0,
+      "n": 5,
+      "n_valid": 5,
+      "success": 4,
+      "tags": [
+        "round3b"
+      ],
+      "trials": [
+        {
+          "basis": "CHAIN_STEP_FAILED",
+          "repair_class": null,
+          "success": false,
+          "tag": "round3b",
+          "trial": 1
+        },
+        {
+          "basis": "CHAIN_VERIFIED",
+          "repair_class": null,
+          "success": true,
+          "tag": "round3b",
+          "trial": 2
+        },
+        {
+          "basis": "CHAIN_VERIFIED",
+          "repair_class": null,
+          "success": true,
+          "tag": "round3b",
+          "trial": 3
+        },
+        {
+          "basis": "CHAIN_VERIFIED",
+          "repair_class": null,
+          "success": true,
+          "tag": "round3b",
+          "trial": 4
+        },
+        {
+          "basis": "CHAIN_VERIFIED",
+          "repair_class": null,
+          "success": true,
+          "tag": "round3b",
+          "trial": 5
+        }
+      ],
+      "tsr": 80.0
+    },
+    {
+      "arm": "C",
+      "bases": {
+        "CHAIN_VERIFIED": 5
+      },
+      "invalid_infra": 0,
+      "n": 5,
+      "n_valid": 5,
+      "success": 5,
+      "tags": [
+        "round3b"
+      ],
+      "trials": [
+        {
+          "basis": "CHAIN_VERIFIED",
+          "repair_class": "predefined_retry",
+          "success": true,
+          "tag": "round3b",
+          "trial": 1
+        },
+        {
+          "basis": "CHAIN_VERIFIED",
+          "repair_class": "predefined_retry",
+          "success": true,
+          "tag": "round3b",
+          "trial": 2
+        },
+        {
+          "basis": "CHAIN_VERIFIED",
+          "repair_class": "predefined_retry",
+          "success": true,
+          "tag": "round3b",
+          "trial": 3
+        },
+        {
+          "basis": "CHAIN_VERIFIED",
+          "repair_class": "predefined_retry",
+          "success": true,
+          "tag": "round3b",
+          "trial": 4
+        },
+        {
+          "basis": "CHAIN_VERIFIED",
+          "repair_class": "predefined_retry",
+          "success": true,
+          "tag": "round3b",
+          "trial": 5
+        }
+      ],
+      "tsr": 100.0
+    }
+  ],
+  "schema_version": 1,
+  "totals": {
+    "A": {
+      "invalid_infra": 0,
+      "n": 5,
+      "n_valid": 5,
+      "success": 5,
+      "tsr": 100.0
+    },
+    "B": {
+      "invalid_infra": 0,
+      "n": 5,
+      "n_valid": 5,
+      "success": 4,
+      "tsr": 80.0
+    },
+    "C": {
+      "invalid_infra": 0,
+      "n": 5,
+      "n_valid": 5,
+      "success": 5,
+      "tsr": 100.0
+    }
+  },
+  "window": {
+    "id": "W_R2WIN4",
+    "merge_rule": "per (task, arm, trial): highest tag round3 < round3b",
+    "path": "artifacts/round2/W_R2WIN4",
+    "round": "III task 1 (T2 chain)"
+  }
+}
