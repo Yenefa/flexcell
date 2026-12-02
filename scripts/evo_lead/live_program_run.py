@@ -190,14 +190,21 @@ def author_program(author_mode, instruction, world, spec, layout, out_dir=None):
         result = author.author_result(instruction, world, spec=spec)
         if not result.ok or not result.source:
             error = dict(result.error or {})
-            attempts = list((result.provenance or {}).get("attempts") or [])
+            provenance_obj = result.provenance
+            provenance_map = {}
+            if provenance_obj is not None:
+                if hasattr(provenance_obj, "to_dict"):
+                    provenance_map = provenance_obj.to_dict()
+                elif isinstance(provenance_obj, dict):
+                    provenance_map = provenance_obj
+            attempts = list(provenance_map.get("attempts") or [])
             if out_dir is not None:
                 fail_dir = Path(out_dir)
                 fail_dir.mkdir(parents=True, exist_ok=True)
                 (fail_dir / "llm_failure.json").write_text(json.dumps({
                     "error": error,
                     "attempts": attempts,
-                    "model": (result.provenance or {}).get("model"),
+                    "model": provenance_map.get("model"),
                 }, ensure_ascii=False, indent=2), encoding="utf-8")
             raise SystemExit("LLM_AUTHOR_FAILED: %s %s attempts=%d"
                              % (error.get("code", "UNKNOWN"),
