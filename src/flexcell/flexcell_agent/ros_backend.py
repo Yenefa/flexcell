@@ -113,6 +113,7 @@ class RosBackend(SkillBackend):
                  resample_world: bool = True,
                  resample_timeout_s: float = 15.0,
                  world_ttl_s: float = 1.0,
+                 enforce_world_revision: bool = False,
                  snapshot_timeout_s: float = 10.0,
                  layout: Optional[Layout] = None):
         self.node_name = node_name
@@ -123,6 +124,7 @@ class RosBackend(SkillBackend):
         self.resample_world = bool(resample_world)
         self.resample_timeout_s = float(resample_timeout_s)
         self.world_ttl_s = float(world_ttl_s)
+        self.enforce_world_revision = bool(enforce_world_revision)  # MoveToPose gate is disabled in Day-2 config; safety layer owns freshness
         self.snapshot_timeout_s = float(snapshot_timeout_s)
         self.layout = layout or load_layout()
         self._rclpy = None
@@ -292,8 +294,7 @@ class RosBackend(SkillBackend):
             'deadline_ms': int(resolved.get('deadline_ms', 0) or 0),
             'motion_profile_id': str(resolved.get('profile', 'demo_slow')),
             'profile': str(resolved.get('profile', 'demo_slow')),
-            'expected_world_revision': (self._last_world.revision
-                                        if self._last_world is not None else 0),
+            'expected_world_revision': (self._last_world.revision if (self.enforce_world_revision and self._last_world is not None) else 0),
             'refresh': spec.name == 'observe',
             'max_age_s': 0.0,
             'position_tolerance_m': float(resolved.get('position_tolerance_m', 0.05)),

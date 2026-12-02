@@ -126,3 +126,32 @@ T2/B/C PENDING 原因：链式第一步后 `target_box_b` 被推动 >10 mm，第
 ### 10.4 环境观察（影响复现）
 
 长时间真实窗口后 gz-transport 的 `/gazebo/worlds` 服务会卡死（模型列表 MISSING、reset 的 respawn `transport_ok=false`）；`flexcell stop` → `start` 后 19/19 恢复。已写入复现须知，避免把环境僵死误判成任务失败。
+
+## 11. WAM 接入的实测（2026-12-02 下午，追加）
+
+### 11.1 离线接口与准入
+
+- `flexcell_wam`：79 个纯 Python 用例全绿；fixture sha256 `ddac8151…`；6-DoF→OMX 4-DOF+夹爪投影、`AdmissionBridge` 逐动作过现有 `SafetyLayer.admit`。
+- 离线 shadow：2 条 `move_ee` ALLOW（9/9 检查），夹爪直令 REJECT `ERR_WAM_GRIPPER_REQUIRES_SKILL`；包内无 rclpy import。
+
+### 11.2 真机（仿真）执行 shadow chunk —— 不是模型推理
+
+`scripts/wam/live_shadow_exec.py`：手写固定 fixture（`source_kind=hand_written_fixture`，`is_model_inference=False`）→ 投影 → SafetyLayer.admit → broker → `/move_to_pose` → 实测位姿验证。
+
+| action | 类型 | 结果 | 实测误差 |
+| --- | --- | --- | --- |
+| 0 | eef_se3 到 (0.18, 0, 0.24) | EXECUTED + verified | 7.35 mm |
+| 1 | eef_delta_se3 下降 60 mm | EXECUTED + verified | 6.99 mm |
+| 2 | gripper_aperture 直令 | REJECT `ERR_WAM_GRIPPER_REQUIRES_SKILL` | — |
+
+另一个**失败关闭**证据：不刷新观测连续 admit 整块时，第 2/3 个动作返回 `ERR_WAM_STALE`（freshness 门），说明动作块不能拿一次旧快照连续驱动机械臂；正确模式是逐动作重新观测（上表即此模式）。
+
+### 11.3 集成修复（真实缺口）
+
+`RosBackend` 原先把 `expected_world_revision` 设为当前 revision，但部署的 MoveToPose 世界门是关闭的（Day-2 配置），服务端据此拒绝每一次 `move_ee`（`ERR_STALE_WORLD`）。已改为默认发 0，并新增 `enforce_world_revision` 开关；freshness 由独立安全层负责，不降低门槛。改动后 `flexcell_agent` 179 个测试全绿。
+
+### 11.4 边界（必须与上面数字一起引用）
+
+- **本轮没有任何真实 WAM 推理**：没有模型权重、没有 GPU（VRAM=0）、没有成功率或泛化结论。
+- 上面是**接口/安全门/执行链路**的实测；fixture 是手写的，不代表任何模型行为。
+- 真跑 WAM 的 Blocker：DreamZero 14B / Wall-OSS 微调 ≥48 GB VRAM；本机 15 GB RAM、无 CUDA。

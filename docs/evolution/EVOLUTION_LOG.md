@@ -86,3 +86,9 @@
 **结果：不能。** 单变量消融（同 template 程序、同 seed、N=5）：no_retry 0/5、predefined_retry 4/5、evolution_repair 4/5；(b)(c) 最终程序 sha256 完全相同 → EVOLUTION_ADVANTAGE_NOT_DEMONSTRATED。
 **H7**：WAM 能否接进现有安全层而不破坏边界？**接口层面成立**：79 单测全绿，shadow chunk 经 SafetyLayer 全 ALLOW、夹爪直令 REJECT；但**没有任何真实 WAM 推理**（无 GPU/权重），仅适配器 + 回放。
 **环境**：长窗口后 gz-transport 会僵死；stop→start 恢复。
+
+## R7 — WAM shadow 真机执行 + 集成修复（2026-12-02 下午）
+
+**H8**：WAM 动作块能否经独立安全层安全地驱动真实（仿真）机械臂？**链路成立**：shadow fixture 两条 move_ee 经 admit→broker→MoveToPose 执行并实测通过（7.35/6.99 mm），夹爪直令与陈旧块被拒。
+**修复**：RosBackend 的 expected_world_revision 默认发 0（部署的 MoveToPose 世界门关闭，否则每次都 ERR_STALE_WORLD）；freshness 仍由安全层把关，179 tests 全绿。
+**边界**：仍无任何真实 WAM 推理。
