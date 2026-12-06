@@ -26,6 +26,7 @@ from flexcell_interfaces.srv import QueryCarry
 
 from flexcell_skills.contracts.skill_result import derive_status
 from flexcell_skills.release_attitude import attitude_gate, tilt_deg
+from flexcell_skills.release_aperture import release_aperture_verdict
 from flexcell_skills.joint_follow import SnapshotWatch, follow_failure_detail, check_backend_parameter
 from flexcell_skills.common import (
     GripperClient, JsonlLog, MoveToPoseClient, PlanningSceneOps,
@@ -66,6 +67,12 @@ class PlaceServer(Node):
         self.declare_parameter('record_execution_commands', False)
         self.declare_parameter('gripper_action', '/gripper_controller/gripper_cmd')
         self.declare_parameter('gripper_open_position', 0.02)
+        # Issue #255: the commanded opening above is not reachable (measured
+        # free-space opening is ~0.0104 m), so judging the release against it
+        # reports a real release as a failure. Set this to the measured
+        # reachable opening to calibrate; 0.0 keeps the commanded value.
+        self.declare_parameter('gripper_open_reference_m', 0.0)
+        self.declare_parameter('gripper_closed_position', -0.011)
         self.declare_parameter('release_aperture_tolerance_m', 0.005)
         self.declare_parameter('release_hover_m', 0.10)
         self.declare_parameter('release_clearance_m', 0.012)
@@ -103,6 +110,8 @@ class PlaceServer(Node):
                                       telemetry=gp('record_execution_commands').value)
         self._scene = PlanningSceneOps(self)
         self._gripper_open = float(gp('gripper_open_position').value)
+        self._gripper_open_reference = float(gp('gripper_open_reference_m').value)
+        self._gripper_closed = float(gp('gripper_closed_position').value)
         self._release_aperture_tolerance_m = float(
             gp('release_aperture_tolerance_m').value)
         self._hover = float(gp('release_hover_m').value)
@@ -423,13 +432,22 @@ class PlaceServer(Node):
             # the drop check below still decides the physical outcome.
             open_state = gripper_outcome(gres, requested=self._gripper_open)
             rec['gripper_open'] = open_state
-            if (open_state["position"] is not None
-                    and open_state["aperture_error"] is not None
-                    and open_state["aperture_error"] > self._release_aperture_tolerance_m
-                    and not open_state["reached_goal"]):
-                detail = ('gripper did not open (position=%r requested=%r stalled=%r)'
-                          % (open_state["position"], self._gripper_open,
-                             open_state["stalled"]))
+            # Issue #255: judge against the aperture the gripper can reach, not
+            # against the command it cannot satisfy. Uncalibrated, the reference
+            # is the commanded value, so this is the pre-#255 decision.
+            release = release_aperture_verdict(
+                open_state, commanded_m=self._gripper_open,
+                tolerance_m=self._release_aperture_tolerance_m,
+                calibrated_m=self._gripper_open_reference,
+                closed_m=self._gripper_closed)
+            rec['release_aperture'] = release
+            # An unmeasured aperture is not evidence of a failed release (see
+            # common.gripper_outcome); the drop check below still decides. A
+            # broken configuration (BAD_INPUT) is a different thing and must be
+            # loud rather than silently accepted.
+            if not release["ok"] and release["reason"] not in (
+                    'NOT_MEASURED', 'REFERENCE_UNAVAILABLE'):
+                detail = release["detail"]
                 if self._carry_backend == 'detachable_joint':
                     # The physical joint is already released; the jaws can stall
                     # against the box that just settled between them. The
