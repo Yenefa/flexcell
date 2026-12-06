@@ -205,3 +205,91 @@ def test_invalid_scan_input_fails_closed(tmp_path, kind):
     assert result.returncode == 2
     assert 'SCAN ERROR:' in result.stderr
     assert 'SCAN COMPLETE:' not in result.stdout
+
+def test_object_dunders_are_always_defined(tmp_path):
+    """self.__dict__ is how a property setter reaches a read-only property.
+
+    task_fsm_server.py stores its lazily created quarantine that way; calling
+    that a ghost attribute would fail CI on correct code.
+    """
+    result = scan(tmp_path, {'skills.py': '''
+        class Node2:
+            @property
+            def gate(self):
+                return self.__dict__.get("_gate")
+            @gate.setter
+            def gate(self, value):
+                self.__dict__["_gate"] = value
+    '''})
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_a_made_up_dunder_is_still_a_ghost(tmp_path):
+    result = scan(tmp_path, {'skills.py': '''
+        class Broken:
+            def run(self):
+                return self.__not_a_real_dunder__
+    '''})
+    assert result.returncode == 1
+    assert 'self.__not_a_real_dunder__' in result.stdout
+
+
+def test_a_lazily_imported_node_base_still_grants_the_node_api(tmp_path):
+    """camera_snapshot.py imports rclpy inside the function that defines Grabber.
+
+    A module-level-only view of imports cannot resolve that base, so every
+    create_subscription looks like a ghost and CI fails on correct code.
+    """
+    result = scan(tmp_path, {'skills.py': '''
+        class Skill:
+            def run(self):
+                from rclpy.node import Node
+                class Grabber(Node):
+                    def __init__(self):
+                        self.create_subscription(1, 2, 3, 4)
+                return Grabber()
+    '''})
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_a_lazy_import_does_not_grant_the_node_api_to_a_plain_class(tmp_path):
+    """The same import must not silence a real ghost on an unrelated class."""
+    result = scan(tmp_path, {'skills.py': '''
+        class Plain:
+            def run(self):
+                import rclpy
+                from rclpy.node import Node
+                return self.create_subscription()
+    '''})
+    assert result.returncode == 1
+    assert 'Plain -> self.create_subscription' in result.stdout
+
+
+def test_outer_self_inside_a_nested_class_is_not_the_nested_class_self(tmp_path):
+    """push_server.py's _IO names its own parameter _self and closes over self.
+
+    Attributing self._measure to _IO would invent a ghost the class cannot have.
+    """
+    result = scan(tmp_path, {'skills.py': '''
+        class PushServer:
+            def _measure(self, name): return [0.0, 0.0, 0.0]
+            def _execute(self):
+                class _IO:
+                    def measure(_self):
+                        return self._measure("box")
+                return _IO()
+    '''})
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_a_nested_class_still_cannot_hide_its_own_ghost(tmp_path):
+    result = scan(tmp_path, {'skills.py': '''
+        class Outer:
+            def execute(self):
+                class Inner:
+                    def run(self):
+                        return self._nothing_defines_this
+                return Inner()
+    '''})
+    assert result.returncode == 1
+    assert 'Inner -> self._nothing_defines_this' in result.stdout
