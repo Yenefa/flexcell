@@ -12,6 +12,12 @@ sys.path.insert(0, str(HERE))
 
 from pilot import fixtures, gazebo, gazebo_task, runner, tasks
 from pilot.manifest import load
+from pilot.paths import ensure_contract_package_importable
+
+# The task templates execute a copy of contracts/composite.py, which imports by
+# absolute package name. A colcon install supplies that; a bare checkout does
+# not, and the self-test path does not need it, so this is a no-op there.
+ensure_contract_package_importable()
 
 TASK_W5E2E = ("The two-object task fails because the second object is not "
               "registered (target_not_available). Run the target once, then add it to "
