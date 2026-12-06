@@ -2,6 +2,12 @@
 FROM ros:jazzy-ros-base@sha256:8eed0a4669bbf43ee331878a4c39bd8ebddea8e3312a58b4fae8edb14526b617 AS dependencies
 SHELL ["/bin/bash", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive
+# ADR-004 pins the Jazzy MTC 0.1.8 line, not one ROS build id. The repositories
+# drop superseded builds - 0.1.8-1noble.20260915 is gone - so a literal build
+# pin makes the whole sim image unbuildable. The version below is the current
+# 0.1.8 build; move it when the repositories drop it, and keep the 0.1.8 line.
+# (A comment cannot live inside the apt-get continuation below: it would be
+# passed to apt-get as an argument.)
 # The optional combined CA is a build secret for managed development proxies.
 # GitHub-hosted builds use their normal system trust; no session CA enters a layer.
 RUN --mount=type=secret,id=system_ca \
@@ -19,8 +25,8 @@ RUN --mount=type=secret,id=system_ca \
       ros-jazzy-moveit ros-jazzy-ros-gz ros-jazzy-gz-ros2-control \
       ros-jazzy-ros2-controllers ros-jazzy-rmw-cyclonedds-cpp \
       ros-jazzy-realsense2-description ros-jazzy-warehouse-ros-sqlite \
-      ros-jazzy-moveit-task-constructor-core=0.1.8-1noble.20260915.205448 \
-      ros-jazzy-moveit-task-constructor-capabilities=0.1.8-1noble.20260915.211634 \
+      ros-jazzy-moveit-task-constructor-core=0.1.8-1noble.20261105.183757 \
+      ros-jazzy-moveit-task-constructor-capabilities=0.1.8-1noble.20261105.185728 \
       libegl1 libgl1-mesa-dri mesa-utils ffmpeg; \
     dpkg-query -W > /opt/dependency-packages.tsv; \
     rm -rf /var/lib/apt/lists/*
