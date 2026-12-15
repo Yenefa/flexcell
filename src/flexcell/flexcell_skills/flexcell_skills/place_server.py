@@ -25,11 +25,12 @@ from flexcell_interfaces.action import PlaceObject
 from flexcell_interfaces.srv import QueryCarry
 
 from flexcell_skills.contracts.skill_result import derive_status
+from flexcell_skills.placement_observation import finite_number, valid_position, valid_sample
 from flexcell_skills.release_attitude import attitude_gate, tilt_deg
 from flexcell_skills.joint_follow import SnapshotWatch, follow_failure_detail, check_backend_parameter
 from flexcell_skills.common import (
     GripperClient, JsonlLog, MoveToPoseClient, PlanningSceneOps,
-    crash_detail, dist3, interruptible_sleep, new_evidence, pose_msg,
+    crash_detail, interruptible_sleep, new_evidence, pose_msg,
     sample_gz_pose, wait_future)
 
 R = PlaceObject.Result
@@ -124,6 +125,11 @@ class PlaceServer(Node):
         self.create_service(Trigger, '/flexcell/place_ready', self._on_ready)
         self._size = list(gp('object_size').value)
         self._max_release_tilt = float(gp('max_release_tilt_deg').value)
+        if (not all(finite_number(v) for v in (
+                self._tol, self._settle, self._max_release_tilt, self._gripper_open,
+                self._clearance, self._hover, self._carry, self._retreat))
+                or self._tol <= 0 or self._settle < 0):
+            raise ValueError('invalid PLACE metric, tolerance or settle interval')
         # One declared contract: the gate exists only where the level-release
         # solver can run. A legacy profile cannot level the release, so a gate
         # there would lift, carry and only then refuse - a late surprise, not
@@ -167,7 +173,7 @@ class PlaceServer(Node):
                 return None, 0, 'canceled before attached-point planning; carry held'
             client = self._point
             measured, error = sample_gz_pose(target_object, max_age_s=.5)
-            if measured is None:
+            if not valid_sample(measured):
                 return None, 0, 'attached object sample unavailable; carry held: ' + str(error)
             planned, reason = client.prepare_point(target_object, measured, position, profile, self._deadline)
             if not planned:
@@ -257,6 +263,10 @@ class PlaceServer(Node):
                 return finish(R.OUTCOME_FAILED, R.ERR_INVALID_GOAL,
                               'place_pose frame must be world (got %r)' % frame)
             pp = goal.place_pose.pose.position
+            place_pos = [pp.x, pp.y, pp.z]
+            if not valid_position(place_pos):
+                return finish(R.OUTCOME_FAILED, R.ERR_INVALID_GOAL,
+                              'place_pose position must be finite')
 
             # carried check (planning scene is the source of truth for carries)
             carried, err = self._scene.is_attached(goal.object_name)
@@ -271,7 +281,6 @@ class PlaceServer(Node):
                     return finish(R.OUTCOME_FAILED, R.ERR_INTERNAL,
                                   follow_failure_detail(follow.problem()))
 
-            place_pos = [pp.x, pp.y, pp.z]
             cancel_requested = lambda: (goal_handle.is_cancel_requested or
                                         (follow is not None and bool(follow.problem())))  # noqa: E731
 
@@ -291,13 +300,16 @@ class PlaceServer(Node):
                 hover = [pp.x, pp.y, box_target_z + self._hover]
                 descend = [pp.x, pp.y, box_target_z]
                 retreat = [pp.x, pp.y, box_target_z + self._retreat]
+            if not all(valid_position(p) for p in (hover, descend, retreat)):
+                return finish(R.OUTCOME_FAILED, R.ERR_INVALID_GOAL,
+                              'nonfinite motion target; carry held')
             rec['skill_backend'] = 'mtc' if mtc is not None else 'legacy'
             rec['planning_target_reference'] = 'attached_box_center' if joint_targets else 'end_effector_link'
             if mtc is not None:
                 planning_object, planning_quat = place_pos, None
                 if joint_targets:
                     sampled, error = sample_gz_pose(goal.object_name, max_age_s=.5)
-                    if sampled is None:
+                    if not valid_sample(sampled):
                         return finish(R.OUTCOME_FAILED, R.ERR_PLACE_FAILED,
                                       'attached object sample unavailable before planning: %s' % error)
                     planning_object, planning_quat = sampled
@@ -354,14 +366,23 @@ class PlaceServer(Node):
                 if not all(math.isfinite(value) for value in retreat):
                     return finish(R.OUTCOME_FAILED, R.ERR_PLACE_FAILED,
                                   'nonfinite measured retreat target; carry held')
-            sampled, error = sample_gz_pose(goal.object_name, max_age_s=.5)
-            if sampled is None:
+            # Wait for the service before sampling, not after a good pose goes stale.
+            if not self._carry_release.wait_for_service(timeout_sec=5.0):
                 return finish(R.OUTCOME_FAILED, R.ERR_PLACE_FAILED,
-                              'pre-release physical observation unavailable; carry held: %s' % error)
+                              'carry release service unavailable; object remains attached')
+            if goal_handle.is_cancel_requested:
+                return finish(R.OUTCOME_CANCELED, R.ERR_CANCELED,
+                              'canceled before release sample; carry held')
+            sampled, error = sample_gz_pose(
+                goal.object_name, max_age_s=.5, after_monotonic=time.monotonic())
+            if not valid_sample(sampled):
+                return finish(R.OUTCOME_FAILED, R.ERR_PLACE_FAILED,
+                              'pre-release physical observation unavailable; carry held: %s'
+                              % (error or 'invalid pose'))
             release_pos, release_quat = sampled
             rec['object_before_release'] = list(release_pos) + list(release_quat)
             if joint_targets:
-                rec['release_target_error_m'] = dist3(sampled[0], descend)
+                rec['release_target_error_m'] = math.dist(sampled[0], descend)
                 if not math.isfinite(rec['release_target_error_m']) or rec['release_target_error_m'] > self._tol:
                     return finish(R.OUTCOME_FAILED, R.ERR_PLACE_FAILED,
                                   'attached object outside unchanged place tolerance before release; carry held')
@@ -393,17 +414,17 @@ class PlaceServer(Node):
                 follow = None  # Release is intentional; no later motion is carrying the box.
             self._feedback(goal_handle, 'RELEASING', t0)
             # release: stop the carry servo first, then free the planning scene
-            if not self._carry_release.wait_for_service(timeout_sec=5.0):
-                return finish(R.OUTCOME_FAILED, R.ERR_PLACE_FAILED,
-                              'carry release service unavailable; object remains attached')
+            if goal_handle.is_cancel_requested:
+                return finish(R.OUTCOME_CANCELED, R.ERR_CANCELED,
+                              'canceled before release request; carry held')
             release_future = self._carry_release.call_async(Trigger.Request())
             if wait_future(release_future, 5.0) != 'done':
                 return finish(R.OUTCOME_FAILED, R.ERR_PLACE_FAILED,
                               'carry release acknowledgement timed out')
             release = release_future.result()
-            if not release.success:
+            if getattr(release, 'success', None) is not True:
                 return finish(R.OUTCOME_FAILED, R.ERR_PLACE_FAILED,
-                              'carry release failed: %s' % release.message)
+                              'carry release failed: %s' % getattr(release, 'message', 'missing acknowledgement'))
             rec['carry_release_confirmed'] = True
             sok, serr = self._scene.detach_to_world(
                 goal.object_name, release_pos, self._size, orientation=release_quat)
@@ -421,14 +442,20 @@ class PlaceServer(Node):
             if interruptible_sleep(self._settle, cancel_requested):
                 return finish(R.OUTCOME_CANCELED, R.ERR_CANCELED,
                               'canceled during settle (object already released)')
-            sampled, err = sample_gz_pose(goal.object_name)
-            if sampled is None:
+            sampled, err = sample_gz_pose(goal.object_name, after_monotonic=time.monotonic())
+            if goal_handle.is_cancel_requested:
+                return finish(R.OUTCOME_CANCELED, R.ERR_CANCELED,
+                              'canceled after settle (object already released)')
+            if not valid_sample(sampled):
                 return finish(R.OUTCOME_FAILED, R.ERR_PLACE_FAILED,
-                              'post-drop observe failed: %s' % err)
+                              'post-drop observe failed: %s' % (err or 'invalid pose'))
             box_after, box_quat = sampled
+            drop_err = math.dist(box_after, place_pos)
+            if not math.isfinite(drop_err):
+                return finish(R.OUTCOME_FAILED, R.ERR_PLACE_FAILED,
+                              'nonfinite drop error; refusing retreat')
             res.object_pose_after = pose_msg(box_after, box_quat)
             rec['box_after'] = box_after
-            drop_err = dist3(box_after, place_pos)
             rec['place_error_m'] = drop_err
             # The released object may settle at a different pose. Keep that
             # measured orientation for subsequent plans and re-grasps.

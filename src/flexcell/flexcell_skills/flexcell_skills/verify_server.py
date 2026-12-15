@@ -17,8 +17,9 @@ from rclpy.node import Node
 from flexcell_interfaces.action import VerifyObject
 
 from flexcell_skills.common import (
-    JsonlLog, crash_detail, dist3, new_evidence, pose_msg, sample_gz_pose)
+    JsonlLog, crash_detail, new_evidence, pose_msg, sample_gz_pose)
 from flexcell_skills.contracts.skill_result import derive_status
+from flexcell_skills.placement_observation import finite_number, valid_position, valid_sample
 
 R = VerifyObject.Result
 
@@ -34,6 +35,8 @@ class VerifyServer(Node):
 
         gp = self.get_parameter
         self._default_tol = float(gp('default_tolerance_m').value)
+        if not finite_number(self._default_tol) or self._default_tol <= 0:
+            raise ValueError('default_tolerance_m must be finite and positive')
         self._log = JsonlLog(self, gp('log_dir').value, gp('log_file').value)
         self._seq = 0
 
@@ -58,7 +61,7 @@ class VerifyServer(Node):
             'request_id': rid,
             'evidence_id': evidence,
             'object_name': goal.object_name,
-            'tolerance_m': goal.position_tolerance_m or self._default_tol,
+            'tolerance_m': None,
         }
 
         def finish(outcome, error, detail, succeed):
@@ -84,15 +87,29 @@ class VerifyServer(Node):
             if goal_handle.is_cancel_requested:
                 return finish(R.OUTCOME_CANCELED, R.ERR_CANCELED,
                               'canceled before verify', False)
-            sampled, err = sample_gz_pose(goal.object_name)
-            if sampled is None:
-                return finish(R.OUTCOME_FAILED, R.ERR_OBJECT_UNKNOWN, err, False)
-
-            position, quat = sampled
             exp = goal.expected_pose
             ep = [exp.position.x, exp.position.y, exp.position.z]
-            error = dist3(position, ep)
-            tol = goal.position_tolerance_m if goal.position_tolerance_m > 0 else self._default_tol
+            requested = goal.position_tolerance_m
+            if not valid_position(ep) or not finite_number(requested) or requested < 0:
+                # VerifyObject has no ERR_INVALID_GOAL; do not invent a wire code.
+                return finish(R.OUTCOME_FAILED, R.ERR_INTERNAL,
+                              'invalid expected position or tolerance', False)
+            tol = requested if requested > 0 else self._default_tol
+            rec['tolerance_m'] = tol
+            sampled, err = sample_gz_pose(goal.object_name, after_monotonic=t0)
+            if goal_handle.is_cancel_requested:
+                return finish(R.OUTCOME_CANCELED, R.ERR_CANCELED,
+                              'canceled during verify', False)
+            if sampled is None:
+                return finish(R.OUTCOME_FAILED, R.ERR_OBJECT_UNKNOWN, err, False)
+            if not valid_sample(sampled):
+                return finish(R.OUTCOME_FAILED, R.ERR_WORLD_STATE_UNAVAILABLE,
+                              'invalid measured pose', False)
+            position, quat = sampled
+            error = math.dist(position, ep)
+            if not math.isfinite(error):
+                return finish(R.OUTCOME_FAILED, R.ERR_WORLD_STATE_UNAVAILABLE,
+                              'invalid verification distance', False)
             verified = error <= tol
 
             res.measured_pose = pose_msg(position, quat)

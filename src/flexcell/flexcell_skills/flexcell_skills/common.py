@@ -240,20 +240,25 @@ def _ensure_gz_pose_stream(world='empty'):
         time.sleep(0.1)
 
 
-def sample_gz_pose(model_name, timeout_s=6.0, world='empty', max_age_s=1.0):
+def sample_gz_pose(model_name, timeout_s=6.0, world='empty', max_age_s=1.0,
+                   *, after_monotonic=None):
     """Ground-truth model pose from the live gz Pose_V stream.
 
     Returns ((position[3], quat[4]), None) or (None, error). The error
     distinguishes 'pose stream is not flowing' (global observation failure,
     recoverable) from 'not seen in pose stream' (object-specific, e.g. the
     object was removed from the world).
+
+    after_monotonic is a strict worker-receipt barrier in host time, not a
+    simulation timestamp. A cached pre-action frame must not verify the action.
     """
     _ensure_gz_pose_stream(world)
     deadline = time.monotonic() + timeout_s
     while True:
         with _GZ_STREAM['lock']:
             entry = _GZ_STREAM['poses'].get(model_name)
-        if entry is not None and time.monotonic() - entry[2] <= max_age_s:
+        if (entry is not None and 0.0 <= time.monotonic() - entry[2] <= max_age_s
+                and (after_monotonic is None or entry[2] > after_monotonic)):
             return (entry[0], entry[1]), None
         if time.monotonic() >= deadline:
             with _GZ_STREAM['lock']:
