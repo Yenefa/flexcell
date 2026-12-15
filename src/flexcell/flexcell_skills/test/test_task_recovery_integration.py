@@ -16,6 +16,7 @@ from flexcell_interfaces.action import (
 from flexcell_skills.contracts.skill_transport import SkillTransport
 from flexcell_skills.decision_policy import Decision, FSMPolicy
 from flexcell_skills.jev_policy import JevPolicy
+from flexcell_skills.resume_policy import ResumePolicy
 from test_executor_integration import (
     _GoalHandle,
     _make_fsm,
@@ -256,3 +257,96 @@ def test_legacy_helper_and_native_dispatch_share_the_same_latch(tmp_path):
     result, error = node._demo_call(client, PickObject.Goal(), 'PICK_A', None, 0., .1)
     assert result is None and 'not dispatched' in error
     assert len(client.goals) == handle.cancels == 1
+
+
+@pytest.mark.parametrize('state,label', [
+    (True, 'RESIDUAL_CARRY'), (None, 'RESIDUAL_UNKNOWN'), (False, 'IDLE'),
+])
+def test_carrying_verify_is_stopped_before_send_and_failed_owner_is_reconciled(tmp_path, state, label):
+    node, events, states = task(tmp_path)
+    node._policy = JevPolicy(_ScriptedJevBackend(['PICK', 'VERIFY']))
+    node._cli_pick = Client(pick('p'))
+    node._carry_engaged_snapshot.side_effect = [(state, 'post failure'), (False, 'cleared')]
+    failed = node._execute(goal())
+    assert failed.error_code == failed.ERR_SAFETY_REJECTED
+    assert not failed.object_at_place and 'verify_while_carrying' in failed.detail
+    assert not node._cli_place.goals and not node._cli_verify.goals
+    # Cancellation wire fields retain their documented, cancellation-only meaning.
+    assert not failed.residual_carry and not failed.carry_state_unknown
+    assert states[-1] == label
+    assert node._has_pending_skill_goal() is (state is not False)
+    if state is not False:
+        assert events[-1]['label'] == 'FAILURE' and events[-1]['state'] == label
+        assert node._execute(goal()).error_code == 41
+        assert len(node._cli_pick.goals) == 1
+        node._poll_skill_quarantine()
+        assert states[-1] == 'IDLE' and not node._has_pending_skill_goal()
+
+
+def test_failure_without_cancel_after_place_requires_a_clear_read(tmp_path):
+    node, events, states = task(tmp_path)
+    node._cli_pick, node._cli_place = Client(pick('p')), Client(place('l', 25))
+    node._carry_engaged_snapshot.side_effect = [TimeoutError('unknown'), (False, 'clear')]
+    result = node._execute(goal())
+    assert result.outcome == 1 and 'carry state unknown after failure' in result.detail
+    assert len(node._cli_place.goals) == 1 and not node._cli_verify.goals
+    assert events[-1]['label'] == 'FAILURE'
+    assert states[-1] == 'RESIDUAL_UNKNOWN'
+    assert node._execute_demo(_GoalHandle(RunDemo.Goal())).error_code == 41
+    node._poll_skill_quarantine()
+    assert states[-1] == 'IDLE'
+
+
+def test_failure_before_a_motion_or_engaged_observation_does_not_invent_a_hold(tmp_path):
+    node, events, states = task(tmp_path)
+    node._cli_observe = Client(observe('bad', bad=True))
+    result = node._execute(goal())
+    assert result.outcome == 1 and states[-1] == 'IDLE'
+    assert not events and not node._cli_pick.goals
+    node._carry_engaged_snapshot.assert_not_called()
+
+
+def test_policy_cannot_clear_executor_carry_during_a_wait(tmp_path):
+    class Mutator(FSMPolicy):
+        mutated = False
+
+        def decide(self, world, goal, constraints, history):
+            if history and history[-1].action == 'PICK':
+                if self.mutated:
+                    return Decision('VERIFY', history[-1].target)
+                self.mutated = True
+                world.carry.engaged, world.carry.object_id = False, ''
+                return Decision('WAIT', '')
+            return super().decide(world, goal, constraints, history)
+
+    node, _, _ = task(tmp_path)
+    node._policy, node._cli_pick = Mutator(), Client(pick('p'))
+    result = node._execute(goal())
+    assert 'verify_while_carrying' in result.detail and not node._cli_verify.goals
+
+
+def test_verify_refresh_cannot_discard_a_confirmed_engaged_snapshot(tmp_path):
+    node, _, states = task(tmp_path)
+    node._cli_pick = Client(pick('p'))
+    node._cli_verify = Client(verify('v', mismatch=True), verify('should-not-run'))
+    refresh = observe('o2')
+    carry = refresh.value.replies[0].value.result.world_state.carry
+    carry.engaged, carry.object_id = True, 'target_box_a'
+    node._cli_observe = Client(observe('o'), refresh)
+    node._carry_engaged_snapshot.return_value = True, 'held'
+    result = node._execute(goal())
+    assert result.error_code == result.ERR_SAFETY_REJECTED
+    assert len(node._cli_verify.goals) == 1
+    assert states[-1] == 'RESIDUAL_CARRY'
+
+
+def test_resume_independently_verifies_without_motion_on_a_clear_arm(tmp_path):
+    node, _, states = task(tmp_path)
+    node._policy = ResumePolicy(FSMPolicy())
+    initial = observe('o')
+    initial.value.replies[0].value.result.world_state.objects[0].pose = _pose(.12, -.15)
+    node._cli_observe = Client(initial)
+    result = node._execute(goal())
+    assert result.outcome == 0 and result.object_at_place
+    assert not node._cli_pick.goals and not node._cli_place.goals
+    assert len(node._cli_verify.goals) == 1 and states[-1] == 'IDLE'

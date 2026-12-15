@@ -15,6 +15,8 @@ Rejection reasons (all typed, recorded with the FULL decision object):
   world_stale         - freshest object pose_age_s exceeds the constraint
                         (STALE_WORLD emission point, error_codes ERR_STALE_WORLD)
   target_not_available - PICK: object missing/unavailable in the world
+  carry_state_unknown - neither motion nor completion on an unreadable arm
+  verify_while_carrying - no independent placement while holding a payload
   already_carried     - PICK: something is already carried
   not_carried         - PLACE: the target object is not the carried one
 
@@ -77,6 +79,13 @@ def validate(decision, goal, world_dict, constraints):
                 for o in objects.values() if o.get('available')]
         if ages and max(ages) > constraints.max_world_age_s:
             return False, STALE_WORLD
+
+    # Carry state comes from the observed backend, then from the executor's
+    # measured PICK / PLACE updates. A missing flag is not an empty arm.
+    if not isinstance(carry, dict) or type(carry.get('engaged')) is not bool:
+        return False, 'carry_state_unknown'
+    if decision.action == 'VERIFY' and carry['engaged']:
+        return False, 'verify_while_carrying'
 
     # 5) PICK: object available (gz truth, not backend belief) and nothing
     #    else already carried
@@ -160,6 +169,8 @@ def rejection_canonical_code(reason):
         'world_required': ERR_STALE_WORLD,
         STALE_WORLD: ERR_STALE_WORLD,
         'target_not_available': ERR_OBJECT_NOT_FOUND,
+        'carry_state_unknown': ERR_SAFETY_REJECTED,
+        'verify_while_carrying': ERR_SAFETY_REJECTED,
         'already_carried': ERR_SAFETY_REJECTED,
         'not_carried': ERR_NOT_CARRIED,
         'destination_occupied': ERR_SAFETY_REJECTED,

@@ -20,6 +20,7 @@ honoured between states; a canceled mid-task leaves the robot in the state the
 skills left it in and reports honestly.
 """
 
+import copy
 import json
 import os
 import threading
@@ -607,30 +608,34 @@ class TaskFsmServer(Node):
                 'SAFETY TEST HOOK armed: first decision will be planted '
                 '(%r -> %r)' % (planted.action, planted.target))
         planted_used = False
+        # Query again before returning IDLE if a failed task may have left
+        # carry engaged. A child terminal status alone says nothing about it.
+        check_carry_on_failure = False
 
         def finish(outcome, error, detail):
             res.outcome, res.error_code = outcome, error
             res.detail, res.fsm_trace, res.evidence_id = detail, trace, evidence
             residual_carry = False
             carry_state_unknown = False
-            if outcome == result_type.OUTCOME_CANCELED:
+            canceled = outcome == result_type.OUTCOME_CANCELED
+            if canceled or (outcome == result_type.OUTCOME_FAILED and
+                            check_carry_on_failure and not self._transport().pending):
                 try:
                     engaged, carry_detail = self._carry_engaged_snapshot()
                 except Exception as exc:
                     engaged, carry_detail = None, 'carry query failed: %s' % type(exc).__name__
-                if engaged is None:
-                    carry_state_unknown = True
-                    self._transport().hold_carry(run_id, engaged)
-                    res.carry_state_unknown = True
-                    detail = ('%s; carry state unknown after cancel; treating arm '
-                              'as unsafe (%s)' % (detail, carry_detail or 'no snapshot'))
-                    res.detail = detail
-                elif engaged:
-                    residual_carry = True
-                    self._transport().hold_carry(run_id, engaged)
-                    res.residual_carry = True
-                    detail = ('%s; residual carry engaged (%s); arm not returned '
-                              'home' % (detail, carry_detail or 'carry held'))
+                if engaged is not False:
+                    self._transport().hold_carry(
+                        run_id, engaged, label='CANCEL' if canceled else 'FAILURE')
+                    if engaged is True:
+                        residual_carry = res.residual_carry = canceled
+                        detail = ('%s; residual carry engaged (%s); arm not returned '
+                                  'home' % (detail, carry_detail or 'carry held'))
+                    else:
+                        carry_state_unknown = res.carry_state_unknown = canceled
+                        detail = ('%s; carry state unknown after %s; treating arm '
+                                  'as unsafe (%s)' % (detail, 'cancel' if canceled else 'failure',
+                                                      carry_detail or 'no snapshot'))
                     res.detail = detail
             duration_s = time.monotonic() - t0
             final = {
@@ -703,8 +708,8 @@ class TaskFsmServer(Node):
                           'another demo task is active')
         owns_arm = not admission_held
         self._active_task_run_id = run_id
-        self._publish_task_state('BUSY')
         try:
+            self._publish_task_state('BUSY')
             if self._has_pending_skill_goal():
                 return finish(
                     result_type.OUTCOME_FAILED, result_type.ERR_RESOURCE_BUSY,
@@ -789,8 +794,9 @@ class TaskFsmServer(Node):
                 episode.begin_step(world_canonical, goal_obj, constraints,
                                    history)
                 t_dec = time.perf_counter_ns()
-                decision = self._policy.decide(world, goal_obj, constraints,
-                                               tuple(history))
+                # Policies may inspect but never edit the authoritative world.
+                decision = self._policy.decide(copy.deepcopy(world), goal_obj,
+                                               constraints, tuple(history))
                 d_ms = (time.perf_counter_ns() - t_dec) / 1_000_000.0
                 if planted is not None and not planted_used:
                     # issue #6 AC test hook: the executor receives the planted
@@ -924,6 +930,12 @@ class TaskFsmServer(Node):
                                   'outcome': o_outcome if r is not None else None,
                                   'error_code': int(r.error_code) if r is not None else None,
                                   'evidence_id': o_evidence})
+                    if o_ok and r.world_state.carry.engaged:
+                        check_carry_on_failure = True
+                        if verify_refresh:
+                            return finish(result_type.OUTCOME_FAILED,
+                                          result_type.ERR_SAFETY_REJECTED,
+                                          'VERIFY refresh found carry engaged')
                     if verify_refresh:
                         # frozen behavior: the verify-path reobserve result is
                         # ignored - the re-verify decides
@@ -973,6 +985,7 @@ class TaskFsmServer(Node):
                     pg = PickObject.Goal()
                     pg.object_name = decision.target
                     pg.motion_profile_id = constraints.motion_profile_id
+                    check_carry_on_failure = True
                     r, err = self._demo_call(self._cli_pick, pg, label,
                                              goal_handle, t0, 90.0)
                     record_skill_evidence(ACTION_PICK, r, err)
@@ -1049,6 +1062,7 @@ class TaskFsmServer(Node):
                     pg.object_name = decision.target
                     pg.place_pose = zone_pose
                     pg.motion_profile_id = constraints.motion_profile_id
+                    check_carry_on_failure = True
                     r, err = self._demo_call(self._cli_place, pg, label,
                                              goal_handle, t0, 90.0)
                     record_skill_evidence(ACTION_PLACE, r, err)

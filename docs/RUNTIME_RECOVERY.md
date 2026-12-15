@@ -68,6 +68,23 @@ ROS contracts: [Jazzy GoalStatus](https://github.com/ros2/rcl_interfaces/blob/ja
 [rclpy action client](https://github.com/ros2/rclpy/blob/jazzy/rclpy/rclpy/action/client.py),
 [steady-clock timer support](https://github.com/ros2/rclpy/blob/jazzy/rclpy/rclpy/node.py).
 
+
+### Carry is part of the completion contract
+
+A VERIFY issued while carrying any object cannot establish an independent
+placement. Reject it before dispatch. A legitimate Resume probe on an empty
+arm still takes one independent measurement and can finish without motion.
+An observation during a VERIFY retry normally does not guide motion; if it
+confirms the arm is engaged, however, it must not be silently discarded.
+
+A non-canceled failure after a PICK or PLACE attempt, or an observation that
+found carry engaged, now also checks the backend before advertising IDLE.
+Failure holds are labeled `FAILURE`; the two existing ROS cancellation flags
+remain cancellation-only. A fresh explicit false clears the latch; missing
+or contradictory replies are not a clear arm. A policy receives a private
+copy of the world so an accidental mutation cannot affect the next gate.
+This is an executor invariant, not process isolation of arbitrary code.
+
 ## Verification
 
 From `src/flexcell/flexcell_skills`, Python with pytest, no ROS:

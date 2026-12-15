@@ -89,10 +89,10 @@ class SkillTransport:
             cleanup.poll()
         return None, f'{self.label} {reason}'
 
-    def hold_carry(self, run_id, engaged):
-        """Extend (never replace) any existing transport hold after cancel."""
+    def hold_carry(self, run_id, engaged, *, label='CANCEL'):
+        """Extend (never replace) any hold after a cancellation or failure."""
         if not self.pending:
-            self.run_id, self.label = run_id, 'CANCEL'
+            self.run_id, self.label = run_id, label
             self._hold('carry not confirmed clear')
         self.state = 'RESIDUAL_CARRY' if engaged is True else 'RESIDUAL_UNKNOWN'
         self._emit('carry_held', state=self.state)

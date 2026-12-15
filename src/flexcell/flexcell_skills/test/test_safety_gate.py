@@ -125,11 +125,31 @@ class TestSafetyGate(unittest.TestCase):
                               _constraints())
         self.assertTrue(ok, reason)
 
+    def test_verify_requires_an_explicitly_empty_arm(self):
+        for target in ('target_box_a', 'target_box_b'):
+            world = _world(engaged=True, carried='target_box_a')
+            self.assertEqual(validate(_dec('VERIFY', target), _goal(),
+                                      world, _constraints()),
+                             (False, 'verify_while_carrying'))
+        self.assertEqual(rejection_canonical_code('verify_while_carrying'),
+                         ERR_SAFETY_REJECTED)
+        self.assertTrue(validate(_dec('VERIFY'), _goal(), _world(), _constraints())[0])
+
+    def test_unknown_carry_does_not_authorize_motion_or_completion(self):
+        for state in (None, {}, {'engaged': 0}, {'engaged': 'false'}):
+            world = _world()
+            world['world_state']['carry'] = state
+            for action in ('PICK', 'PLACE', 'VERIFY'):
+                self.assertEqual(validate(_dec(action), _goal(), world, _constraints()),
+                                 (False, 'carry_state_unknown'))
+        self.assertEqual(rejection_canonical_code('carry_state_unknown'),
+                         ERR_SAFETY_REJECTED)
+
     def test_in_contract_proposals_pass(self):
-        w = _world()
         for d in (_dec('OBSERVE'), _dec('PICK'), _dec('PLACE', 'target_box_a'),
                   _dec('VERIFY', 'target_box_a'), _dec('WAIT'),
                   _dec('ABORT')):
+            w = _world()  # after PLACE the arm is no longer carrying
             if d.action == 'PLACE':
                 w = _world(engaged=True, carried='target_box_a')
             ok, reason = validate(d, _goal(), w, _constraints())
