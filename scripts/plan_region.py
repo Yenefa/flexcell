@@ -8,6 +8,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src/flexcell/flexcell_skills'))
+from flexcell_skills.vision_capture import load_vision_json
 from flexcell_skills.visual_region_plan import plan_region
 
 
@@ -20,13 +21,16 @@ def main(argv=None):
     parser.add_argument('--staging', nargs=2, type=float, action='append', default=[],
                         metavar=('X', 'Y'), help='candidate outside the region; may be repeated')
     parser.add_argument('--position-margin-m', type=float, default=.010)
+    parser.add_argument('--require-evidence', action='store_true',
+                        help='reject older unbound captures instead of planning from summaries')
     parser.add_argument('--out', type=Path, help='optional new plan file; never overwritten')
     args = parser.parse_args(argv)
     try:
         observations = args.observations.read_bytes()
         calibration = args.calibration.read_bytes()
-        report = plan_region(json.loads(observations), json.loads(calibration),
-                             args.region, args.staging, args.position_margin_m)
+        report = plan_region(load_vision_json(observations), load_vision_json(calibration),
+                             args.region, args.staging, args.position_margin_m,
+                             require_evidence=args.require_evidence)
         report['input_sha256'] = dict(observations=hashlib.sha256(observations).hexdigest(),
                                       calibration=hashlib.sha256(calibration).hexdigest())
         rc = 0

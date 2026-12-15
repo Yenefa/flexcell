@@ -1,6 +1,7 @@
 """Plan table-top clearing from a recorded visual snapshot; no actuator I/O."""
 import math
 
+from flexcell_skills.vision_capture import verify_evidence
 from flexcell_skills.vision_geometry import validate_calibration
 
 BOX_SIDE_M = .035
@@ -23,7 +24,7 @@ def rectangle_distance(point, region):
                       max(ymin - point[1], 0., point[1] - ymax))
 
 
-def snapshot_positions(capture, calibration, margin):
+def _snapshot(capture, calibration, margin, require_evidence):
     """Use the first recorded frame, refusing incomplete or moving captures.
 
     Every declared frame is checked; later good frames never replace an invalid
@@ -48,7 +49,7 @@ def snapshot_positions(capture, calibration, margin):
             or type(capture.get('captured_frames')) is not int
             or capture['captured_frames'] != count):
         raise ValueError('a complete AprilTag capture is required')
-    first, last_stamp = None, 0
+    samples, last_stamp = [], 0
     for frame in frames:
         if not isinstance(frame, dict):
             raise ValueError('each visual frame must be an object')
@@ -74,14 +75,21 @@ def snapshot_positions(capture, calibration, margin):
             if abs(point[2] - BOX_CENTER_Z_M) > margin:
                 raise ValueError('visual box is not at the declared table height: ' + name)
             positions[name] = point
-        if first is None:
-            first = positions
-        elif any(math.dist(first[name], positions[name]) > margin for name in names):
+        # A first-frame-only check misses an excursion from +9 to -9 mm
+        # when the reference is in the middle. Bound the complete diameter.
+        if any(math.dist(past[name], positions[name]) > margin for past in samples for name in names):
             raise ValueError('scene moved during the visual capture')
-    return first
+        samples.append(positions)
+    binding = verify_evidence(capture, calibration, required=require_evidence)
+    return samples[0], binding
 
 
-def plan_region(capture, calibration, region, staging, position_margin_m=.010):
+def snapshot_positions(capture, calibration, margin, *, require_evidence=False):
+    """Return only validated first-frame positions for callers not building a plan."""
+    return _snapshot(capture, calibration, margin, require_evidence)[0]
+
+
+def plan_region(capture, calibration, region, staging, position_margin_m=.010, *, require_evidence=False):
     """Select by visual footprint, clear all selected boxes, then restore them.
 
     Staging candidates are supplied by the caller. A bounded search avoids a
@@ -98,7 +106,7 @@ def plan_region(capture, calibration, region, staging, position_margin_m=.010):
     if not isinstance(staging, (list, tuple)) or len(staging) > 16:
         raise ValueError('at most sixteen staging candidates are supported')
     candidates = list(dict.fromkeys(vector(p, 2, 'staging point') for p in staging))
-    positions = snapshot_positions(capture, calibration, margin)
+    positions, binding = _snapshot(capture, calibration, margin, require_evidence)
     selected = []
     for name, point in positions.items():
         distance = rectangle_distance(point, region)
@@ -149,7 +157,7 @@ def plan_region(capture, calibration, region, staging, position_margin_m=.010):
             moves.append(dict(phase=phase, object_name=name, target_world_m=list(target)))
     first = capture['frames'][0]
     return dict(schema_version=1, status='PLANNED', source='VISION_APRILTAG',
-                execution_ready=False, motion_dispatched=False,
+                observation_contract=binding, execution_ready=False, motion_dispatched=False,
                 image_stamp_ns=first['image_stamp_ns'], image=first.get('image'),
                 camera_frame=first['camera_frame'], region_xy_m=list(region),
                 box_size_m=[BOX_SIDE_M] * 3, position_margin_m=margin,

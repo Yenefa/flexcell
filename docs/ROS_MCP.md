@@ -201,11 +201,17 @@ ROS-MCP 执行。输入是 AprilTag 视觉中心和标记映射；工具不读�
 ```bash
 python3 scripts/plan_region.py \
     --observations /tmp/flexcell-camera-level-capture/observations.json \
+    --require-evidence \
     --calibration /tmp/flexcell-camera-level/vision.json \
     --region 0.20 0.28 -0.21 0.04 \
     --staging 0.12 0.05 --staging 0.12 -0.15 \
     --out /tmp/flexcell-camera-level/region-plan.json
 ```
+
+`--require-evidence` 要求第 7 节生成的 v2 记录。先核对标定摘要、图像时间及接收时钟，
+再按原检测与变换重算各箱中心和像素残差；任一项不符就不给出动作列表。
+成功时 `observation_contract=REPLAYED_V2`。旧摘要缺少上述证据，只有省略这个开关
+才接受，并标记为 `LEGACY_UNBOUND`；不把旧摘要的坐标当成重新验证过的原始检测。
 
 将路径和区域替换为实际任务输入。`--staging` 可重复声明候选位置，工具会检查完整保守包络
 出区及箱体间距，并尝试其他组合，避免首个暂存点挡住后续箱子。输出包括选中/保持
@@ -338,6 +344,15 @@ python3 scripts/apriltag_capture.py \
 逐物体输出 `available/reason/world_center_m`，坐标单位为米，来源 `VISION_APRILTAG`。
 RGB/CameraInfo/检测/TF 必须同帧；丢检、重复匹配、旧 TF、无标定或畸变未校正均不可用，
 不可用项没有坐标。需要畸变校正时应先复用 image_proc；当前仿真相机无畸变。
+
+v2 记录保留标定 JSON 的规范化 SHA-256（键排序、紧凑 UTF-8）、图像头、收到图像时的
+模拟时钟、CameraInfo、检测像素与对应 TF。同一时间戳出现冲突时保留失败，不用后来的
+成功消息覆盖；其余时间戳的消息不会挤掉已选帧。按
+[apriltag_ros 3.4.0 的 PnP 点序](https://github.com/christianrauch/apriltag_ros/blob/3.4.0/src/pose_estimation.cpp#L26-L49)，
+把黑色方块中心和四角重投影到当前图像，与
+[检测消息中的五点](https://github.com/christianrauch/apriltag_ros/blob/3.4.0/src/AprilTagNode.cpp#L223-L242)
+逐个比对。任一点误差超过 1.5 像素则拒绝该标签，例如同帧 A/B 的 TF 被对调。
+这是固定单目相机的内部一致性检查，不是毫米精度保证、原图认证或实时状态证明。
 
 `OBSERVATIONS_AVAILABLE` **仅表示五帧数据齐全，不表示定位达标**；
 报告固定保留 `accuracy_assessed=false`。独立比较端另取静止箱体真值，计算每帧三维
