@@ -275,6 +275,71 @@ class PlaceCallbackTests(unittest.TestCase):
         self.assertEqual(rig.motion.call_count, 3)
 
 
+class OpeningCallbackTests(unittest.TestCase):
+
+    def test_missing_and_closed_receipts_block_retreat_but_preserve_pose(self):
+        for backend in ("velocity_servo", "detachable_joint"):
+            for gripper in (None, True, NS(position=float("nan"), reached_goal=True, stalled=False),
+                            NS(position=-.011, reached_goal=False, stalled=True),
+                            NS(position=-.011, reached_goal=True, stalled=False)):
+                with self.subTest(backend=backend, gripper=gripper):
+                    rig = Rig(backend)
+                    rig.server._gripper.command.return_value = (gripper, None)
+                    result = rig.execute()
+                    self.assertEqual(result.error_code, result.ERR_PLACE_FAILED)
+                    self.assertTrue(rig.row["carry_release_confirmed"])
+                    self.assertFalse(result.released or rig.row["retreat_completed"])
+                    self.assertTrue(rig.row["object_at_target"])
+                    self.assertEqual(rig.motion.call_count, 2)
+                    rig.handle.abort.assert_called_once()
+
+    def test_calibrated_and_commanded_thresholds_are_distinct(self):
+        for reference, expect in ((.0104, True), (0., False)):
+            rig = Rig(gripper_open_reference_m=reference)
+            rig.gripper.position = .0104
+            rig.gripper.reached_goal = False
+            rig.gripper.stalled = True
+            result = rig.execute()
+            self.assertEqual(result.released, expect)
+            self.assertEqual(result.outcome == result.OUTCOME_SUCCEEDED, expect)
+            self.assertEqual(rig.row["release_aperture"]["within_tolerance"], expect)
+            self.assertEqual(rig.row["retreat_completed"], expect)
+
+    def test_rejection_before_executing_with_bad_configuration(self):
+        for kwargs in (dict(release_aperture_tolerance_m=.01), dict(gripper_open_reference_m=.03),
+                       dict(gripper_open_reference_m=float("nan")), dict(gripper_closed_position=.02),
+                       dict(place_tolerance_m=float("inf")), dict(max_release_tilt_deg=float("nan"))):
+            with self.assertRaises(ValueError):
+                Rig(**kwargs)
+
+    def test_failed_gripper_action_cannot_be_hidden_by_valid_pose(self):
+        rig = Rig()
+        rig.server._gripper.command.return_value = (rig.gripper, "gripper terminal status 6")
+        result = rig.execute()
+        self.assertFalse(result.released)
+        self.assertEqual(result.error_code, result.ERR_PLACE_FAILED)
+        self.assertTrue(rig.row["object_at_target"])
+        self.assertIn("status 6", result.detail)
+        self.assertEqual(rig.motion.call_count, 2)
+        rig.server._gripper.command.assert_called_once_with(.020, require_succeeded=True)
+
+    def test_gripper_client_checks_action_wrapper_only_when_requested(self):
+        client = COMMON.GripperClient.__new__(COMMON.GripperClient)
+        client._commands = None
+        message = NS(reached_goal=True, position=.02)
+        for status in (1, 2, 3, 4, 5, 6, "4", None):
+            wrapped = NS(status=status, result=message)
+            action = NS(accepted=True, get_result_async=lambda: NS(
+                done=lambda: True, result=lambda: wrapped))
+            client._cli = NS(wait_for_server=lambda **kw: True,
+                             send_goal_async=lambda goal: NS(done=lambda: True, result=lambda: action))
+            with patch.dict(sys.modules, {"action_msgs.msg": NS(GoalStatus=NS(STATUS_SUCCEEDED=4))}):
+                result, error = client.command(.02, require_succeeded=True)
+            self.assertIs(result, message)
+            self.assertEqual(error is None, status == 4)
+            self.assertEqual(client.command(.02), (message, None))  # PICK compatibility.
+
+
 class VerifyCallbackTests(unittest.TestCase):
 
     def check(self, sample=(TARGET, UP), target=TARGET, tol=0., cancel=False):

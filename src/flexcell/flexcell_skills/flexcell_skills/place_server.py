@@ -27,6 +27,9 @@ from flexcell_interfaces.srv import QueryCarry
 from flexcell_skills.contracts.skill_result import derive_status
 from flexcell_skills.placement_observation import finite_number, valid_position, valid_sample
 from flexcell_skills.release_attitude import attitude_gate, tilt_deg
+from flexcell_skills.release_aperture import (
+    DEFAULT_CLOSED_M, DEFAULT_TOLERANCE_M, receipt_fields,
+    release_aperture_verdict, valid_configuration)
 from flexcell_skills.joint_follow import SnapshotWatch, follow_failure_detail, check_backend_parameter
 from flexcell_skills.common import (
     GripperClient, JsonlLog, MoveToPoseClient, PlanningSceneOps,
@@ -58,6 +61,9 @@ class PlaceServer(Node):
     # Objects built with PlaceServer.__new__ in offline tests inherit the
     # opt-out value, matching the "declare nothing -> no gate" contract.
     _max_release_tilt = DISABLED_RELEASE_TILT_DEG
+    _gripper_open_reference = 0.0
+    _gripper_closed = DEFAULT_CLOSED_M
+    _release_aperture_tolerance_m = DEFAULT_TOLERANCE_M
 
     def __init__(self):
         super().__init__('place_server')
@@ -67,6 +73,10 @@ class PlaceServer(Node):
         self.declare_parameter('record_execution_commands', False)
         self.declare_parameter('gripper_action', '/gripper_controller/gripper_cmd')
         self.declare_parameter('gripper_open_position', 0.02)
+        # Receipt position may precede settling. No inferred 10.4 mm limit.
+        self.declare_parameter('gripper_open_reference_m', 0.0)
+        self.declare_parameter('gripper_closed_position', DEFAULT_CLOSED_M)
+        self.declare_parameter('release_aperture_tolerance_m', DEFAULT_TOLERANCE_M)
         self.declare_parameter('release_hover_m', 0.10)
         self.declare_parameter('release_clearance_m', 0.012)
         self.declare_parameter('carry_offset_m', 0.16)
@@ -102,6 +112,12 @@ class PlaceServer(Node):
                                       telemetry=gp('record_execution_commands').value)
         self._scene = PlanningSceneOps(self)
         self._gripper_open = float(gp('gripper_open_position').value)
+        self._gripper_open_reference = gp('gripper_open_reference_m').value
+        self._gripper_closed = gp('gripper_closed_position').value
+        self._release_aperture_tolerance_m = gp('release_aperture_tolerance_m').value
+        if not valid_configuration(self._gripper_open, self._gripper_open_reference,
+                                   self._gripper_closed, self._release_aperture_tolerance_m):
+            raise ValueError('invalid PLACE aperture configuration')
         self._hover = float(gp('release_hover_m').value)
         self._clearance = float(gp('release_clearance_m').value)
         self._carry = float(gp('carry_offset_m').value)
@@ -270,7 +286,7 @@ class PlaceServer(Node):
 
             # carried check (planning scene is the source of truth for carries)
             carried, err = self._scene.is_attached(goal.object_name)
-            if not carried:
+            if carried is not True:
                 return finish(R.OUTCOME_FAILED, R.ERR_NOT_CARRIED,
                               'object %r is not attached to the arm: %s'
                               % (goal.object_name, err or 'not in attached state'))
@@ -428,24 +444,35 @@ class PlaceServer(Node):
             rec['carry_release_confirmed'] = True
             sok, serr = self._scene.detach_to_world(
                 goal.object_name, release_pos, self._size, orientation=release_quat)
-            if not sok:
+            if sok is not True:
                 return finish(R.OUTCOME_FAILED, R.ERR_PLACE_FAILED,
                               'planning-scene detach failed: %s' % serr)
-            gres, gerr = self._gripper.command(self._gripper_open)
-            if gerr is not None:
-                return finish(R.OUTCOME_FAILED, R.ERR_PLACE_FAILED,
-                              'gripper open failed: %s' % gerr)
-            res.released = True
+            rec['scene_detach_confirmed'] = True
+            gres, gerr = self._gripper.command(self._gripper_open, require_succeeded=True)
+            open_state = receipt_fields(gres)
+            aperture = release_aperture_verdict(
+                open_state, self._gripper_open, self._release_aperture_tolerance_m,
+                calibrated_m=self._gripper_open_reference, closed_m=self._gripper_closed)
+            rec['gripper_open'] = open_state
+            rec['gripper_open_error'] = gerr
+            rec['release_aperture'] = aperture
+            rec['release_evidence'] = 'controller_receipt'
+            rec['retreat_completed'] = False
+            if gerr is None and aperture['ok']:
+                res.released = True
+            # Even a failed opening can leave the object at its destination.
+            # Record independent drop evidence before reporting a blocked
+            # retreat. Never turn a good box pose into actuator success.
 
             # ---------- VERIFYING (internal, ground truth) ----------
             self._feedback(goal_handle, 'VERIFYING', t0)
             if interruptible_sleep(self._settle, cancel_requested):
                 return finish(R.OUTCOME_CANCELED, R.ERR_CANCELED,
-                              'canceled during settle (object already released)')
+                              'canceled during settle (carry release acknowledged)')
             sampled, err = sample_gz_pose(goal.object_name, after_monotonic=time.monotonic())
             if goal_handle.is_cancel_requested:
                 return finish(R.OUTCOME_CANCELED, R.ERR_CANCELED,
-                              'canceled after settle (object already released)')
+                              'canceled after settle (carry release acknowledged)')
             if not valid_sample(sampled):
                 return finish(R.OUTCOME_FAILED, R.ERR_PLACE_FAILED,
                               'post-drop observe failed: %s' % (err or 'invalid pose'))
@@ -457,13 +484,18 @@ class PlaceServer(Node):
             res.object_pose_after = pose_msg(box_after, box_quat)
             rec['box_after'] = box_after
             rec['place_error_m'] = drop_err
+            rec['object_at_target'] = drop_err <= self._tol
             # The released object may settle at a different pose. Keep that
             # measured orientation for subsequent plans and re-grasps.
             sok, serr = self._scene.add_box(
                 goal.object_name, box_after, self._size, orientation=box_quat)
-            if not sok:
+            if sok is not True:
                 return finish(R.OUTCOME_FAILED, R.ERR_PLACE_FAILED,
                               'post-drop scene refresh failed (object released): %s' % serr)
+            if not res.released:
+                return finish(R.OUTCOME_FAILED, R.ERR_PLACE_FAILED,
+                              'opening unconfirmed; no retreat: %s; observed drop error %.4fm'
+                              % (gerr or aperture['detail'], drop_err))
 
             # ---------- RETREATING ----------
             self._feedback(goal_handle, 'RETREATING', t0)
@@ -479,6 +511,7 @@ class PlaceServer(Node):
                               'object dropped (place_err=%.3f) but retreat failed: %s'
                               % (drop_err, detail), motion_err=merr_code)
 
+            rec['retreat_completed'] = True
             if drop_err > self._tol:
                 return finish(R.OUTCOME_FAILED, R.ERR_PLACE_FAILED,
                               'box settled %.3fm from place pose (tol %.3f)'

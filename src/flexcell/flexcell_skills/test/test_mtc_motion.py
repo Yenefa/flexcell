@@ -187,7 +187,8 @@ def test_legacy_joint_place_replans_and_preserves_released_orientation(monkeypat
     server._carry_release.call_async.return_value.result.return_value = NS(success=True)
     server._scene.detach_to_world.return_value = (True, None)
     server._scene.add_box.return_value = (scene_ok, 'scene rejected' if not scene_ok else '')
-    server._gripper.command.return_value = (True, None)
+    server._gripper.command.return_value = (
+        NS(position=.02, reached_goal=True, stalled=False, effort=10.), None)
     server._size, server._gripper_open, server._settle = [.035]*3, .02, 0.
     poses = [[.25, 0., .12], [.12, -.15, .1675], [.12, -.15, .0675], [.12, -.15, .0175]]
     quats = [[0., 0., 0., 1.], [0., 0., 0., 1.],

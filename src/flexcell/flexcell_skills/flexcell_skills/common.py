@@ -462,7 +462,7 @@ class GripperClient:
             self._commands = node.create_publisher(String, '/flexcell/execution_command',
                 QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL))
 
-    def command(self, position, max_effort=10.0, timeout_s=10.0):
+    def command(self, position, max_effort=10.0, timeout_s=10.0, *, require_succeeded=False):
         if not self._cli.wait_for_server(timeout_sec=5.0):
             return None, 'gripper action unavailable'
         g = GripperCommand.Goal()
@@ -484,7 +484,15 @@ class GripperClient:
         rf = AcceptedGoalResult(gh)
         if wait_future(rf, timeout_s) != 'done':
             return None, 'gripper result timeout'
-        return rf.result().result, None
+        reply = rf.result()
+        if require_succeeded:
+            from action_msgs.msg import GoalStatus
+            status = getattr(reply, 'status', None)
+            if type(status) is not int or status != GoalStatus.STATUS_SUCCEEDED:
+                # Preserve the diagnostic sample without treating an aborted
+                # or canceled action's populated payload as success.
+                return getattr(reply, 'result', None), 'gripper terminal status %r' % status
+        return reply.result, None
 
 
 class PlanningSceneOps:
