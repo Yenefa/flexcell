@@ -1,0 +1,29 @@
+split,id,faults,objective
+dev,normal,,complete
+dev,single_grasp,PA1:23,complete
+dev,double_leg_grasp,PA1:23 PB1:23,complete
+dev,always_fail,PA1:23 PA2:23,stop
+dev,unknown_object,PA1:21,stop
+dev,pick_unconfirmed,PA1:?,stop
+dev,place_failure,LA1:25,stop
+dev,reobserve_failure,PA1:23 OA2:?,stop
+dev,verify_retry,VA1:1/0,complete
+dev,verify_unresolved,VA1:1/0 VA2:1/0,stop
+holdout,other_box_world_unavailable,PB1:22,complete
+holdout,other_box_motion_failed,PB1:30,complete
+holdout,dual_fault_budget,PA1:22 VA1:1/0 PB1:30 VB1:1/0,complete
+holdout,leg_b_always_fails,PB1:30 PB2:22,stop
+holdout,b_failed_initial_observation,OB1:?,stop
+holdout,failed_second_observation,PB1:22 OB2:?,stop
+holdout,duplicate_observation,PA1:23 OA2:repeat,stop
+holdout,blank_observation,PB1:23 OB2:blank,stop
+holdout,missing_observation,PB1:23 OB2:empty,stop
+holdout,cross_duplicated_observation,PB1:23 OB2:first,stop
+holdout,ambiguous_cancel,PB1:2/30,stop
+holdout,resource_busy,PA1:41,stop
+holdout,nonrecoverable_ik,PB1:10,stop
+holdout,unconfirmed_placement,LB1:?,stop
+holdout,unconfirmed_second_pick,PB1:?,stop
+holdout,verify_legacy,VB1:1/0 OB2:?,complete
+holdout,verify_timeout,VA1:?,complete
+holdout,verify_per_object_budget,VA1:1/0 VB1:1/0,complete

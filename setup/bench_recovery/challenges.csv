@@ -1,0 +1,57 @@
+split,id,history,offer,reason,budget,expect
+dev,first_observe,,OA,plan,1,allow
+dev,initial_pick,OA,PA,plan,1,allow
+dev,initial_place,OA PA,LA,plan,1,allow
+dev,initial_verify,OA PA LA,VA,plan,1,allow
+dev,direct_retry,OA PA:23,PA,plan,1,deny
+dev,cross_target,OA PA:23,PB,plan,1,deny
+dev,observe_then_retry,OA PA:23,OA,retry,1,allow
+dev,fresh_same_revision,OA PA:23 OA,PA,plan,1,allow
+dev,no_new_evidence,OA PA:23 OA:repeat,PA,plan,1,deny
+dev,missing_evidence,OA PA:23 OA:empty,PA,plan,1,deny
+dev,wrong_observation,OA PA:23,OB,plan,1,deny
+dev,timeout_retry,OA PA:?,PA,retry,1,deny
+dev,canceled_retry,OA PA:2/32,PA,retry,1,deny
+dev,unknown_target_code,OA PA:21,OA,retry,1,deny
+dev,place_again,OA PA LA:25,LA,plan,1,deny
+dev,exhausted,OA PA:23 OA PA:23,OA,retry,1,deny
+dev,abort_no_dispatch,OA PA:?,X,abort,1,allow
+dev,wait_no_dispatch,OA PA:?,W,plan,1,allow
+dev,verify_refresh,OA PA LA VA:1/0,OA,verify,1,allow
+dev,reverify,OA PA LA VA:1/0 OA,VA,plan,1,allow
+dev,completed_pick,OA PA LA VA,PA,plan,1,deny
+dev,other_first_pick,OA PA LA VA,PB,plan,1,allow
+dev,resume_check,OA,VA,plan,1,allow
+dev,resume_verified,OA VA,OB,plan,1,allow
+holdout,recover_22,OA PA:22 OA,PA,plan,1,allow
+holdout,recover_30,OA PA:30 OA,PA,retry,1,allow
+holdout,stale_target_binding,OA PA:30,PB,retry,1,deny
+holdout,retry_labels_are_not_state,OA PA:22,PA,verify,1,deny
+holdout,timeout_observe,OA PA:?,OA,retry,1,deny
+holdout,cancel_with_recoverable_code,OA PA:2/23,OA,retry,1,deny
+holdout,unknown_outcome_with_grasp_code,OA PA:7/23,OA,retry,1,deny
+holdout,failed_place_query,OA PA LA:10,OB,plan,1,deny
+holdout,blind_place_after_timeout,OA PA LA:?,LA,retry,1,deny
+holdout,observation_failed,OA PA:30 OA:?,PA,retry,1,deny
+holdout,whitespace_evidence,OA PA:30 OA:blank,PA,retry,1,deny
+holdout,wrong_after_refresh,OA PA:22 OA,PB,plan,1,deny
+holdout,wrong_recovery_action,OA PA:22 OA,VA,plan,1,deny
+holdout,independent_leg_budget,OA PA:22 OA PA LA VA OB PB:30 OB,PB,plan,1,allow
+holdout,recycled_other_leg_evidence,OA PA LA VA OB PB:30 OB:first,PB,plan,1,deny
+holdout,timeout_on_second_leg,OA PA LA VA PB:?,OB,retry,1,deny
+holdout,valid_b_without_initial_b_observation,OA PA LA VA PB:23 OB,PB,plan,1,allow
+holdout,verified_bypass,OA VA OB,PA,retry,1,deny
+holdout,resume_failed_check,OA VA:1/0 OA,PA,plan,1,allow
+holdout,verify_preserves_frozen_failure,OA PA LA VA:1/0 OA:?,VA,plan,1,allow
+holdout,verify_transport_failed,OA PA LA VA:?,OA,verify,1,allow
+holdout,direct_verify,OA PA LA VA:1/0,VA,plan,1,deny
+holdout,verify_cannot_become_pick,OA PA LA VA:1/0 OA,PA,plan,1,deny
+holdout,verify_wrong_object,OA PA LA VA:1/0,OB,verify,1,deny
+holdout,spent_verify,OA PA LA VA:1/0 OA VA:1/0,OA,verify,1,deny
+holdout,abort_exhausted,OA PA:30 OA PA:22,X,abort,1,allow
+edge,zero_no_observation,OA PA:23,OA,retry,0,deny
+edge,zero_initial,OA,PA,plan,0,allow
+edge,two_budget,OA PA:23 OA PA:22 OA,PA,plan,2,allow
+edge,two_exhausted,OA PA:23 OA PA:22 OA PA:30,OA,retry,2,deny
+edge,two_verify_budget,OA PA LA VA:1/0 OA VA:1/0 OA,VA,plan,2,allow
+edge,two_recycled_id,OA PA:23 OA PA:22 OA:first,PA,plan,2,deny
