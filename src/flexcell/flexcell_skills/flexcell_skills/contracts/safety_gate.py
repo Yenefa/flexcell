@@ -12,7 +12,7 @@ Rejection reasons (all typed, recorded with the FULL decision object):
                         (B2/B3: the executor owns the action menu)
   unknown_target      - decision.target is not one of the task assignments
   world_required      - the decision needs world state but none exists yet
-  world_stale         - freshest object pose_age_s exceeds the constraint
+  world_stale         - oldest available object pose_age_s exceeds the constraint
                         (STALE_WORLD emission point, error_codes ERR_STALE_WORLD)
   target_not_available - PICK: object missing/unavailable in the world
   carry_state_unknown - neither motion nor completion on an unreadable arm
@@ -29,6 +29,8 @@ executor accounts evaluated/rejected and exposes invalid-decisions-per-1000.
 """
 
 import math
+
+from flexcell_skills.contracts.observation_lease import AgeFault, age_limit_ns, pose_age_ns
 
 STALE_WORLD = 'world_stale'
 SAFETY_REJECTED = 'safety_rejected'
@@ -74,11 +76,15 @@ def validate(decision, goal, world_dict, constraints):
     carry = ws.get('carry', {})
 
     # 4) world freshness gate (STALE_WORLD emission point)
-    if constraints.max_world_age_s > 0:
-        ages = [float(o.get('pose_age_s') or 0.0)
-                for o in objects.values() if o.get('available')]
-        if ages and max(ages) > constraints.max_world_age_s:
-            return False, STALE_WORLD
+    try:
+        limit_ns = age_limit_ns(constraints.max_world_age_s)
+        if limit_ns:
+            ages = [pose_age_ns(o.get('pose_age_s')) for o in objects.values()
+                    if o.get('available')]
+            if not ages or max(ages) > limit_ns:
+                return False, STALE_WORLD
+    except AgeFault:
+        return False, STALE_WORLD
 
     # Carry state comes from the observed backend, then from the executor's
     # measured PICK / PLACE updates. A missing flag is not an empty arm.

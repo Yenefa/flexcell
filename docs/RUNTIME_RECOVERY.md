@@ -85,6 +85,51 @@ or contradictory replies are not a clear arm. A policy receives a private
 copy of the world so an accidental mutation cannot affect the next gate.
 This is an executor invariant, not process isolation of arbitrary code.
 
+## Optional observation expiry at PICK
+
+The task server accepts a read-only startup parameter `max_world_age_s`
+(seconds). **Default 0.0** retains historical traces, including unstamped test
+fixtures. Set a positive numeric value in the task node's ROS parameter
+overrides to require the checks below. There is no learned default or claim
+that a particular bound is sufficient for hardware. An invalid value fails
+startup instead of silently disabling the gate.
+
+For each successful observation:
+
+- Only the simulation v2 world in the `world` frame is understood. Every
+  available object needs a finite, nonnegative `pose_age_s`. The original
+  response is inspected before JSON rounds small numbers. A nonzero ROS
+  header stamp must lie between the observing task's request and receipt.
+- The **host** bound is the largest available pose age, rounded up to ns,
+  plus the host-monotonic delay since immediately before the OBSERVE call.
+  This intentionally overcounts discovery and response delay because the
+  sampling instant inside ObserveServer is unavailable.
+- The **ROS** bound is the task node's current ROS time minus the world
+  header's ROS stamp. These clocks are never subtracted across domains.
+  Both bounds must fit the same inclusive limit. Sampled backward jumps,
+  a missing reading or a zero ROS clock invalidate the lease. Unsampled
+  clock jumps and a producer that sends a fabricated age cannot be detected.
+
+The static age check remains in the shared world gate. The elapsed-time
+check applies **before each new PICK**, not to an already-carried payload.
+It runs after the policy and again immediately after service discovery
+before SendGoal. A rejected pre-send check creates one refused decision,
+no synthetic skill result, no retry and no additional motion. A new
+observation binds a new lease even if the pose revision is unchanged.
+An empty-arm Resume VERIFY is still a separate measurement.
+
+Inspect `age_guard` in the decision log for request, receipt, policy and
+pre-send readings, the two computed ages and the refusal, if any. Invalid
+raw observations instead fail the observation contract in the run log.
+This checks **age since simulator stream reception**, not camera capture
+freshness. It tests the dispatch instant, not later execution or continuous
+world validity. A paused simulator cannot buy extra host time. The source
+and the task server must share the ROS time basis; clock skew or transport
+lag may conservatively block a legitimate action.
+
+References: [ROS clock design](https://design.ros2.org/articles/clock_and_time.html),
+[Jazzy read-only parameter descriptor](https://github.com/ros2/rcl_interfaces/blob/jazzy/rcl_interfaces/msg/ParameterDescriptor.msg).
+
 ## Verification
 
 From `src/flexcell/flexcell_skills`, Python with pytest, no ROS:
@@ -92,14 +137,16 @@ From `src/flexcell/flexcell_skills`, Python with pytest, no ROS:
 ```sh
 python3 -m pytest -q test/test_recovery_guard.py test/test_skill_transport.py \
   test/test_goal_response.py test/test_action_result.py test/test_recovery.py \
-  test/test_decision_policy.py test/test_hybrid_policy.py test/test_resume_policy.py
+  test/test_decision_policy.py test/test_hybrid_policy.py test/test_resume_policy.py \
+  test/test_observation_lease.py test/test_safety_gate.py
 ```
 
 With the project's Jazzy interfaces and dependencies built and sourced, add:
 
 ```sh
 python3 -m pytest -q test/test_task_recovery_integration.py \
-  test/test_executor_integration.py test/test_composite_server.py
+  test/test_executor_integration.py test/test_composite_server.py \
+  test/test_task_observation_lease.py
 ```
 
 The integration tests exercise the task executor with controlled action

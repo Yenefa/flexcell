@@ -52,6 +52,8 @@ from flexcell_skills.skill_contract import (
 from flexcell_skills.canonical_state import serialize_envelope
 from flexcell_skills.contracts.error_codes import task_abort_error_code
 from flexcell_skills.contracts.skill_transport import SkillTransport
+from flexcell_skills.contracts.observation_lease import (
+    AgeFault, Observation, PickPermit, Reading, TaskClock, age_limit_ns)
 from flexcell_skills.contracts.composite import (
     CompositeError, Journal, execute as execute_composite, prepare_plan)
 from flexcell_skills.contracts.composite_checkpoint import (
@@ -142,6 +144,14 @@ class TaskFsmServer(Node):
         self.declare_parameter('verify_action', '/verify_object')
         self.declare_parameter('default_place_tolerance_m', 0.05)
         self.declare_parameter('skill_wait_s', 90.0)
+        from rcl_interfaces.msg import ParameterDescriptor
+        self.declare_parameter(
+            'max_world_age_s', 0.0,
+            ParameterDescriptor(
+                read_only=True,
+                description='PICK observation age bound, seconds (0 = disabled)'))
+        self._max_world_age_s = self.get_parameter('max_world_age_s').value
+        age_limit_ns(self._max_world_age_s)  # fail invalid overrides before advertising any action
         self.declare_parameter('log_dir', '~/.ros/flexcell')
         self.declare_parameter('log_file', 'task_fsm.jsonl')
 
@@ -343,7 +353,11 @@ class TaskFsmServer(Node):
     #   evidence references; every step lands in the demo evidence JSONL.
     # =================================================================
 
-    def _demo_call(self, cli, goal, label, goal_handle, t0, deadline_s):
+    def _observation_clock(self):
+        ros_ns = self.get_clock().now().nanoseconds
+        return Reading(time.monotonic_ns(), ros_ns)
+
+    def _demo_call(self, cli, goal, label, goal_handle, t0, deadline_s, *, before_send=None):
         """Run one skill for the demo; returns (result, None) or (None, err_detail)."""
         if goal_handle is not None:
             fb_type = (RunPickPlace.Feedback if isinstance(
@@ -352,7 +366,8 @@ class TaskFsmServer(Node):
             fb.state = label
             fb.elapsed_ms = int((time.monotonic() - t0) * 1000)
             goal_handle.publish_feedback(fb)
-        return self._invoke_skill(cli, goal, label, goal_handle, deadline_s)
+        return self._invoke_skill(cli, goal, label, goal_handle, deadline_s,
+                                  before_send=before_send)
 
     def _transport(self):
         # A few offline drivers construct the node using __new__.
@@ -360,11 +375,11 @@ class TaskFsmServer(Node):
             self._skill_transport = SkillTransport()
         return self._skill_transport
 
-    def _invoke_skill(self, cli, goal, label, goal_handle, deadline_s):
+    def _invoke_skill(self, cli, goal, label, goal_handle, deadline_s, *, before_send=None):
         return self._transport().call(
             cli, goal, label, deadline_s,
             canceled=lambda: goal_handle is not None and goal_handle.is_cancel_requested,
-            run_id=getattr(self, '_active_task_run_id', ''))
+            run_id=getattr(self, '_active_task_run_id', ''), before_send=before_send)
 
     def _has_pending_skill_goal(self):
         return self._transport().pending or bool(getattr(self, '_pending_skill_sends', {}))
@@ -732,8 +747,11 @@ class TaskFsmServer(Node):
                 verify_tolerance_m=(self._tol if single else self._demo_tol),
                 motion_profile_id=(goal.motion_profile_id or 'demo_slow'
                                    if single else 'demo_slow'),
-                max_world_age_s=0.0,
+                max_world_age_s=getattr(self, '_max_world_age_s', 0.0),
             )
+            limit_ns = age_limit_ns(constraints.max_world_age_s)
+            clock = TaskClock(self._observation_clock) if limit_ns else None
+            observation = None
             zone_of = dict(goal_obj.assignments)
             world = None
             history = []
@@ -755,6 +773,24 @@ class TaskFsmServer(Node):
             last_world_revision = 0
             last_observe_evidence = ''
             last_fail_label = ''
+
+            def reject(record, reason):
+                nonlocal safety_rejected
+                safety_rejected += 1
+                self._decision_log.write(dict(
+                    record, dispatched=False, safety_rejection=reason))
+                episode.record_executor_result(
+                    detail='safety rejection: %s' % reason,
+                    post_condition='SAFETY_REJECTED')
+                # Only object-not-found has a matching action-specific number.
+                code = (result_type.ERR_OBJECT_NOT_FOUND
+                        if rejection_canonical_code(reason) == ERR_OBJECT_NOT_FOUND
+                        else result_type.ERR_SAFETY_REJECTED)
+                if reason == BUDGET_EXHAUSTED:
+                    code = result_type.ERR_RECOVERY_EXHAUSTED
+                return finish(result_type.OUTCOME_FAILED, code,
+                              'safety gate rejected %s on %r: %s'
+                              % (record['action'], record['target'], reason))
 
             def tag_of(object_id):
                 return 'A' if single or object_id == self._obj_a else 'B'
@@ -827,49 +863,7 @@ class TaskFsmServer(Node):
                 if gate_ok and decision.action == ACTION_PICK:
                     gate_ok, gate_reason = destination_clear(
                         world_dict, decision.target, zones[zone_of[decision.target]])
-                if not gate_ok:
-                    safety_rejected += 1
-                    self._decision_log.write({
-                        'run_id': run_id, 'scenario_id': scenario,
-                        'seq': decision_seq,
-                        'previous_skill_result': prev,
-                        'recovery': recovery_audit,
-                        'action': decision.action, 'target': decision.target,
-                        'confidence': decision.confidence,
-                        'reason_code': decision.reason_code,
-                        'explanation': decision.explanation,
-                        'policy': self._policy.name,
-                        'policy_version': self._policy.version,
-                        'world_revision': last_world_revision,
-                        'observe_evidence_id': last_observe_evidence,
-                        'decide_latency_ms': d_ms,
-                        'policy_trace': decision.policy_trace,
-                        'dispatched': False,
-                        'safety_rejection': gate_reason,
-                    })
-                    episode.record_executor_result(
-                        detail='safety rejection: %s' % gate_reason,
-                        post_condition='SAFETY_REJECTED')
-                    canonical = rejection_canonical_code(gate_reason)
-                    # 21 is present in both action definitions; the remaining
-                    # canonical vocabulary is not on the wire yet, so keep the
-                    # existing ERR_SAFETY_REJECTED for those cases.
-                    code = (result_type.ERR_OBJECT_NOT_FOUND
-                            if canonical == ERR_OBJECT_NOT_FOUND
-                            else result_type.ERR_SAFETY_REJECTED)
-                    if gate_reason == BUDGET_EXHAUSTED:
-                        code = result_type.ERR_RECOVERY_EXHAUSTED
-                    return finish(result_type.OUTCOME_FAILED, code,
-                                  'safety gate rejected %s on %r: %s'
-                                  % (decision.action, decision.target,
-                                     gate_reason))
-                dispatch_view = sanitize_decision(decision)
-                # the dispatch sites read ONLY action/target - the sanitized
-                # assert proves free text (explanation) can never reach a
-                # skill goal (issue #6 §2.6)
-                assert dispatch_view == {'action': decision.action,
-                                         'target': decision.target}
-                self._decision_log.write({
+                record = {
                     'run_id': run_id, 'scenario_id': scenario,
                     'seq': decision_seq,
                     'previous_skill_result': prev,
@@ -884,9 +878,22 @@ class TaskFsmServer(Node):
                     'observe_evidence_id': last_observe_evidence,
                     'decide_latency_ms': d_ms,
                     'policy_trace': decision.policy_trace,
-                    'dispatched': decision.action not in (ACTION_ABORT, 'WAIT'),
-                    'safety_rejection': None,
-                })
+                }
+                if not gate_ok:
+                    return reject(record, gate_reason)
+                dispatch_view = sanitize_decision(decision)
+                assert dispatch_view == {'action': decision.action,
+                                         'target': decision.target}
+                permit = None
+                if limit_ns and decision.action == ACTION_PICK:
+                    permit = PickPermit(observation, last_observe_evidence, limit_ns, clock)
+                    record['age_guard'] = permit.audit
+                    if not permit.decide():
+                        return reject(record, 'world_stale:' + permit.reason)
+                else:
+                    self._decision_log.write(dict(
+                        record, dispatched=decision.action not in (ACTION_ABORT, 'WAIT'),
+                        safety_rejection=None))
 
                 if decision.target and tag_of(decision.target) != tag:
                     tag = tag_of(decision.target)   # leg transition
@@ -908,6 +915,7 @@ class TaskFsmServer(Node):
                         label = 'OBSERVE_%s' % tag
                     og = Observe.Goal()
                     og.refresh = True
+                    requested = clock.sample() if clock else None
                     r, err = self._demo_call(self._cli_observe, og, label,
                                              goal_handle, t0, 30.0)
                     record_skill_evidence(ACTION_OBSERVE, r, err)
@@ -936,6 +944,17 @@ class TaskFsmServer(Node):
                             return finish(result_type.OUTCOME_FAILED,
                                           result_type.ERR_SAFETY_REJECTED,
                                           'VERIFY refresh found carry engaged')
+                    if clock and o_ok:
+                        try:
+                            fresh = Observation.capture(
+                                r.world_state, o_evidence, clock, requested)
+                        except AgeFault as exc:
+                            steps[-1]['age_guard'] = {'reason': str(exc)}
+                            return finish(result_type.OUTCOME_FAILED,
+                                          result_type.ERR_SKILL_CONTRACT_VIOLATION,
+                                          'invalid observation lease: %s' % exc)
+                        if not verify_refresh:
+                            observation = fresh
                     if verify_refresh:
                         # frozen behavior: the verify-path reobserve result is
                         # ignored - the re-verify decides
@@ -985,9 +1004,19 @@ class TaskFsmServer(Node):
                     pg = PickObject.Goal()
                     pg.object_name = decision.target
                     pg.motion_profile_id = constraints.motion_profile_id
-                    check_carry_on_failure = True
-                    r, err = self._demo_call(self._cli_pick, pg, label,
-                                             goal_handle, t0, 90.0)
+                    if permit is None:
+                        check_carry_on_failure = True
+                    try:
+                        r, err = self._demo_call(
+                            self._cli_pick, pg, label, goal_handle, t0, 90.0,
+                            **({'before_send': permit} if permit else {}))
+                    finally:
+                        if permit and permit.reason is None:
+                            check_carry_on_failure |= permit.authorized
+                            self._decision_log.write(dict(
+                                record, dispatched=permit.authorized, safety_rejection=None))
+                    if permit and permit.reason:
+                        return reject(record, 'world_stale:' + permit.reason)
                     record_skill_evidence(ACTION_PICK, r, err)
                     pick_ok = (err is None and r is not None and
                                int(r.outcome) == PickObject.Result.OUTCOME_SUCCEEDED)

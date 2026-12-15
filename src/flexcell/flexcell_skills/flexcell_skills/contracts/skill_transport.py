@@ -117,7 +117,8 @@ class SkillTransport:
         self.pending, self._cleanup, self.state = False, None, 'IDLE'
         return True
 
-    def call(self, client, goal, label, deadline_s, *, canceled=lambda: False, run_id=''):
+    def call(self, client, goal, label, deadline_s, *, canceled=lambda: False, run_id='',
+             before_send=None):
         if self.pending:
             return None, f'{label} not dispatched: previous skill is unresolved'
         if type(deadline_s) not in (int, float) or not math.isfinite(deadline_s) or deadline_s <= 0:
@@ -131,6 +132,10 @@ class SkillTransport:
             return None, f'{label} canceled before dispatch'
         send = handle = read = None
         cancel_sent = terminal = False
+        # Discovery may have blocked. The final authorization belongs here,
+        # not before wait_for_server, and is outside the ambiguous-send path.
+        if before_send is not None and before_send() is not True:
+            return None, f'{label} not dispatched: pre-send check failed'
         try:
             send = client.send_goal_async(goal)
             started = self._now()
