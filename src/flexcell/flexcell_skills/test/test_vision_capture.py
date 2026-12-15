@@ -11,7 +11,7 @@ import pytest
 
 from flexcell_skills.vision_capture import CaptureWindow, calibration_digest, load_vision_json
 from flexcell_skills.vision_geometry import MAX_REPROJECTION_PX, validate_calibration
-from flexcell_skills.visual_region_plan import plan_region
+from flexcell_skills.visual_region_plan import BOX_RADIUS_M, plan_region, snapshot_positions
 
 ROOT = Path(__file__).resolve().parents[4]
 A, B = 'target_box_a', 'target_box_b'
@@ -321,3 +321,60 @@ def test_json_and_cli_reject_ambiguous_duplicate_keys_without_a_partial_plan(tmp
     for token in ('NaN', 'Infinity', '1e1000'):
         with pytest.raises(ValueError):
             load_vision_json('{"value":' + token + '}')
+
+
+@pytest.mark.parametrize('start,middle', [(.184, .178), (.148, .154)])
+def test_membership_can_become_ambiguous_with_less_than_ten_mm_of_motion(start, middle):
+    # The first and last observations agree. Only the middle one loses margin.
+    report = capture(frame(a=(start, 0.)), frame(2*T, a=(middle, 0.)), frame(3*T, a=(start, 0.)))
+    assert snapshot_positions(report, calibration(), .010)[A][0] == pytest.approx(start)
+    with pytest.raises(ValueError, match='membership is ambiguous'):
+        plan(report)
+
+
+def test_a_stage_clear_against_the_first_frame_may_be_blocked_by_an_untouched_box_later():
+    w = capture(frame(b=(.10, -.10)), frame(2*T, b=(.10, -.093)))
+    risky, spare = [.10, -.018], [.10, .15]
+    assert .082 > 2*(BOX_RADIUS_M + .010) > .075
+    with pytest.raises(ValueError, match='no clear-and-restore'):
+        plan_region(w, calibration(), REGION, [risky])
+    result = plan_region(w, calibration(), REGION, [risky, spare])
+    assert result['moves'][0]['target_world_m'][:2] == spare
+    assert result['selected_objects'] == [A] and result['untouched_objects'] == [B]
+    assert result['observed_envelope']['objects'][B]['centre_spread_m'] == pytest.approx(.007)
+
+
+def test_restore_must_also_be_clear_against_every_position_of_untouched_boxes():
+    poses = [frame(b=(.137, 0.)), frame(2*T, b=(.143, 0.))]
+    with pytest.raises(ValueError, match='no clear-and-restore'):
+        plan_region(capture(*poses), calibration(), REGION, [[.10, .15], [.10, -.15]])
+
+
+def test_geometric_explanation_keeps_pixel_and_metre_quantities_separate():
+    early, late = frame(a=(.188, 0.)), frame(2*T, a=(.185, 0.))
+    late[2]['tags'][0]['centre_px'][0] += 1.
+    result = plan(capture(early, late))
+    envelope = result['observed_envelope']
+    assert envelope['frames'] == 2 and envelope['last_image_stamp_ns'] == 2*T
+    assert envelope['interior_limit_m'] == pytest.approx(.0075)
+    assert envelope['exterior_limit_m'] == pytest.approx(.010 + .035 * math.sqrt(3) / 2)
+    assert envelope['endpoint_clearance_m'] == 2 * envelope['exterior_limit_m']
+    evidence = envelope['objects'][A]
+    assert evidence['region_distance_range_m'] == pytest.approx([.002, .005])
+    assert evidence['membership_slack_m'] == pytest.approx(.0025)
+    assert evidence['centre_spread_m'] == pytest.approx(.003)
+    assert result['max_reprojection_error_px'][A] == pytest.approx(1.)
+    # Same first measured restoration point, not an average or a later frame.
+    assert result['moves'][-1]['target_world_m'] == pytest.approx([.188, 0., .0175])
+
+
+@pytest.mark.parametrize('gap', [.0075, .010 + .035 * math.sqrt(3) / 2])
+def test_tangent_decisions_are_not_made_on_floating_point_rounding(gap):
+    with pytest.raises(ValueError, match='membership is ambiguous'):
+        plan(capture(frame(a=(REGION[0] - gap, 0.))))
+
+
+@pytest.mark.parametrize('margin', [math.nan, True, -.001, .018])
+def test_direct_snapshot_reader_cannot_bypass_margin_validation(margin):
+    with pytest.raises(ValueError):
+        snapshot_positions(capture(frame()), calibration(), margin)

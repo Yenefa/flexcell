@@ -1,4 +1,5 @@
 """Plan table-top clearing from a recorded visual snapshot; no actuator I/O."""
+from itertools import combinations
 import math
 
 from flexcell_skills.vision_capture import verify_evidence
@@ -8,6 +9,9 @@ BOX_SIDE_M = .035
 BOX_RADIUS_M = math.sqrt(3.) * BOX_SIDE_M / 2.
 BOX_INNER_RADIUS_M = BOX_SIDE_M / 2.
 BOX_CENTER_Z_M = BOX_SIDE_M / 2.
+# Never decide a strict geometric inequality on sub-nanometre rounding
+# differences between the stored and recomputed centres.
+MIN_DECISION_SLACK_M = 1e-8
 
 
 def vector(value, length, label):
@@ -20,12 +24,22 @@ def vector(value, length, label):
 
 def rectangle_distance(point, region):
     xmin, xmax, ymin, ymax = region
-    return math.hypot(max(xmin - point[0], 0., point[0] - xmax),
-                      max(ymin - point[1], 0., point[1] - ymax))
+    distance = math.hypot(max(xmin - point[0], 0., point[0] - xmax),
+                          max(ymin - point[1], 0., point[1] - ymax))
+    if not math.isfinite(distance):
+        raise ValueError('region distance is not representable')
+    return distance
+
+
+def _margin(value):
+    margin = vector([value], 1, 'position margin')[0]
+    if not 0. <= margin < BOX_INNER_RADIUS_M:
+        raise ValueError('position margin must be nonnegative and below the box half-side')
+    return margin
 
 
 def _snapshot(capture, calibration, margin, require_evidence):
-    """Use the first recorded frame, refusing incomplete or moving captures.
+    """Keep the entire candidate position set for each box, not just frame 0.
 
     Every declared frame is checked; later good frames never replace an invalid
     first observation. The record is a snapshot, not a claim of current pose.
@@ -75,18 +89,21 @@ def _snapshot(capture, calibration, margin, require_evidence):
             if abs(point[2] - BOX_CENTER_Z_M) > margin:
                 raise ValueError('visual box is not at the declared table height: ' + name)
             positions[name] = point
-        # A first-frame-only check misses an excursion from +9 to -9 mm
-        # when the reference is in the middle. Bound the complete diameter.
-        if any(math.dist(past[name], positions[name]) > margin for past in samples for name in names):
-            raise ValueError('scene moved during the visual capture')
         samples.append(positions)
+    series = {name: tuple(row[name] for row in samples) for name in sorted(names)}
+    # A first-frame-only check misses +9 to -9 mm excursions about frame 0.
+    spread = {name: max((math.dist(a, b) for a, b in combinations(points, 2)), default=0.)
+              for name, points in series.items()}
+    if any(value > margin for value in spread.values()):
+        raise ValueError('scene moved during the visual capture')
     binding = verify_evidence(capture, calibration, required=require_evidence)
-    return samples[0], binding
+    return series, spread, binding
 
 
 def snapshot_positions(capture, calibration, margin, *, require_evidence=False):
     """Return only validated first-frame positions for callers not building a plan."""
-    return _snapshot(capture, calibration, margin, require_evidence)[0]
+    series, _, _ = _snapshot(capture, calibration, _margin(margin), require_evidence)
+    return {name: points[0] for name, points in series.items()}
 
 
 def plan_region(capture, calibration, region, staging, position_margin_m=.010, *, require_evidence=False):
@@ -100,38 +117,49 @@ def plan_region(capture, calibration, region, staging, position_margin_m=.010, *
     region = vector(region, 4, 'region')
     if region[0] >= region[1] or region[2] >= region[3]:
         raise ValueError('region requires xmin < xmax and ymin < ymax')
-    margin = vector([position_margin_m], 1, 'position margin')[0]
-    if not 0. <= margin < BOX_INNER_RADIUS_M:
-        raise ValueError('position margin must be nonnegative and below the box half-side')
+    margin = _margin(position_margin_m)
     if not isinstance(staging, (list, tuple)) or len(staging) > 16:
         raise ValueError('at most sixteen staging candidates are supported')
     candidates = list(dict.fromkeys(vector(p, 2, 'staging point') for p in staging))
-    positions, binding = _snapshot(capture, calibration, margin, require_evidence)
-    selected = []
-    for name, point in positions.items():
-        distance = rectangle_distance(point, region)
+    series, spread, binding = _snapshot(capture, calibration, margin, require_evidence)
+    positions = {n: points[0] for n, points in series.items()}
+    inside, outside = BOX_INNER_RADIUS_M - margin, BOX_RADIUS_M + margin
+    selected, bounds = [], {}
+    for name, points in series.items():
+        distances = [rectangle_distance(point, region) for point in points]
+        nearest, farthest = min(distances), max(distances)
         # The capture records centres, not box attitude. The inscribed sphere
         # proves intersection; the circumscribed sphere proves separation.
         # Between those bounds, moving an actually outside box would violate
         # the request to leave outside objects alone, so refuse the ambiguity.
-        if distance < BOX_INNER_RADIUS_M - margin:
+        # The classification must hold for every sampled centre, even when
+        # the observed drift is too small to fail the motion check.
+        if inside - farthest > MIN_DECISION_SLACK_M:
             selected.append(name)
-        elif distance <= BOX_RADIUS_M + margin:
+            slack = inside - farthest
+        elif nearest - outside > MIN_DECISION_SLACK_M:
+            slack = nearest - outside
+        else:
             raise ValueError('region membership is ambiguous within the position margin: ' + name)
-    clearance = 2. * (BOX_RADIUS_M + margin)
-    candidates = [p for p in candidates if rectangle_distance(p, region) > BOX_RADIUS_M + margin]
+        bounds[name] = dict(region_distance_range_m=[nearest, farthest],
+                            membership_slack_m=slack, centre_spread_m=spread[name])
+    clearance = 2. * outside
+    candidates = [p for p in candidates
+                  if rectangle_distance(p, region) - outside > MIN_DECISION_SLACK_M]
     initial = {name: (p[0], p[1], BOX_CENTER_Z_M) for name, p in positions.items()}
 
     def free(state, moving, target):
-        return all(math.dist(target[:2], p[:2]) > clearance
-                   for name, p in state.items() if name != moving)
+        # Unmoved objects occupy the union of all sampled envelopes. Once
+        # moved, a box has one fixed planned endpoint with the same margin.
+        return all(math.dist(target[:2], p[:2]) - clearance > MIN_DECISION_SLACK_M
+                   for name, points in state.items() if name != moving for p in points)
 
     def restore(state, clears):
         state = dict(state)
         for name, _ in reversed(clears):
             if not free(state, name, initial[name]):
                 return False
-            state[name] = initial[name]
+            state[name] = (initial[name],)
         return True
 
     def search(state, remaining, clears):
@@ -141,13 +169,13 @@ def plan_region(capture, calibration, region, staging, position_margin_m=.010, *
             for point in candidates:
                 target = (*point, BOX_CENTER_Z_M)
                 if free(state, name, target):
-                    after = dict(state, **{name: target})
+                    after = {**state, name: (target,)}
                     result = search(after, [n for n in remaining if n != name], clears + [(name, target)])
                     if result is not None:
                         return result
         return None
 
-    clears = search(initial, selected, [])
+    clears = search(series, selected, [])
     if clears is None:
         raise ValueError('no clear-and-restore sequence fits the declared staging candidates')
     moves = []
@@ -155,8 +183,17 @@ def plan_region(capture, calibration, region, staging, position_margin_m=.010, *
                            ('restore', [(name, initial[name]) for name, _ in reversed(clears)])]:
         for name, target in entries:
             moves.append(dict(phase=phase, object_name=name, target_world_m=list(target)))
-    first = capture['frames'][0]
+    frames = capture['frames']
+    first = frames[0]
+    residuals = None
+    if binding == 'REPLAYED_V2':
+        residuals = {name: max(f['objects'][name]['max_reprojection_error_px'] for f in frames)
+                     for name in series}
+    envelope = dict(frames=len(frames), last_image_stamp_ns=frames[-1]['image_stamp_ns'],
+                    interior_limit_m=inside, exterior_limit_m=outside, endpoint_clearance_m=clearance,
+                    min_decision_slack_m=MIN_DECISION_SLACK_M, objects=bounds)
     return dict(schema_version=1, status='PLANNED', source='VISION_APRILTAG',
+                max_reprojection_error_px=residuals, observed_envelope=envelope,
                 observation_contract=binding, execution_ready=False, motion_dispatched=False,
                 image_stamp_ns=first['image_stamp_ns'], image=first.get('image'),
                 camera_frame=first['camera_frame'], region_xy_m=list(region),
