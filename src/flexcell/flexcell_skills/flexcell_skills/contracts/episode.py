@@ -291,18 +291,18 @@ def _history_from_dicts(rows):
         for r in rows)
 
 
-def replay_episode(record, policy):
+def replay_episode(record, policy, *, diff_fields=False):
     """Re-run `policy` on the recorded policy inputs; compare with the
     recorded outputs.  Returns a list of {seq, ok, detail} - empty when the
-    record has no steps."""
+    record has no steps. diff_fields reports typed differences without
+    returning recorded model text. The default comparison stays unchanged."""
     replayed = []
     for step in record.get("steps", []):
         pi = step["policy_input"]
         world_text = pi["world_state_canonical"]
         if world_text is not None:
             # version dispatch: refuses unknown WorldStateSchemaVersion
-            deserialize_envelope(world_text)
-            world = json.loads(world_text)
+            world = deserialize_envelope(world_text)
         else:
             world = None
         goal = _goal_from_dict(pi["goal"])
@@ -311,9 +311,14 @@ def replay_episode(record, policy):
         decision = policy.decide(world, goal, constraints, history)
         got = decision_to_dict(decision)
         want = step["policy_output"]
-        detail = ""
-        ok = want is not None and got == want
-        if not ok:
-            detail = "recorded=%s replayed=%s" % (want, got)
-        replayed.append({"seq": step["seq"], "ok": bool(ok), "detail": detail})
+        row = {"seq": step["seq"], "ok": want is not None and got == want, "detail": ""}
+        if diff_fields:
+            fields = set(got) | set(want or {})
+            row["changed_fields"] = sorted(
+                k for k in fields if k not in got or k not in (want or {})
+                or not same_typed(got[k], want[k]))
+            row["ok"] = not row["changed_fields"]
+        elif not row["ok"]:
+            row["detail"] = "recorded=%s replayed=%s" % (want, got)
+        replayed.append(row)
     return replayed
