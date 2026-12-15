@@ -1145,7 +1145,9 @@ class TaskFsmServer(Node):
                         detail=(err or getattr(r, 'detail', '')),
                         evidence_id=getattr(r, 'evidence_id', '') if r else '')
                     if v_ok:
-                        violation = check_verify(r)
+                        violation = check_verify(
+                            r, expected_position=(zx, zy, zz),
+                            tolerance_m=constraints.verify_tolerance_m)
                         if violation is not None:
                             steps.append({'state': label, 'skill': 'verify',
                                           'ok': False, 'error': violation,

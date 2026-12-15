@@ -1,70 +1,127 @@
-"""Executor-side skill post-condition verification (issue #20, M2.2-0).
+"""Executor-side checks on *declared* skill successes (issue #20).
 
-A skill's declared SUCCESS is not accepted at face value: the executor
-cross-checks the measured markers the skill contract promises before the
-result may drive the task forward.  The motivating shape is the Week-1
-PLACE ghost success: a raising execute callback makes rclpy return a
-default-constructed Result whose outcome=0 reads as SUCCEEDED while every
-contract marker (grasp_attached / released / has_measured_pose) stays at
-its default.  The checks below turn that shape into a typed
-ERR_SKILL_CONTRACT_VIOLATION failure instead of a phantom success.
+This is the consumer boundary, independent of producer-side measurement checks.
+A valid typed non-success still follows normal task recovery. A contradictory
+success returns a diagnostic for ERR_SKILL_CONTRACT_VIOLATION; never let a NaN
+comparison, malformed marker, or inconsistent scalar error certify a motion.
 
-Pure python, duck-typed inputs (getattr), no ROS imports: unit-testable
-offline; the executor passes action Result objects (or any object with
-the same fields) straight in.
-
-Frozen contract constant: every FlexCell skill encodes success as
-outcome == 0 (PickObject/PlaceObject OUTCOME_SUCCEEDED, VerifyObject
-OUTCOME_VERIFIED, Observe OUTCOME_SUCCEEDED).
+Native positions use ROS Pose.position.{x,y,z}. Task goals are numeric triples.
+The marker-only API remains available for old callers with no commanded pose.
 """
 
+import math
 
-def _dist3(a, b):
-    return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2) ** 0.5
+from flexcell_skills.contracts.error_codes import STATUS_SUCCESS
+
+_MISSING = object()
+# Allows last-bit differences in distance calculation and canonical 1e-9 rounding.
+# This is NOT added to the configured task tolerance.
+_ERROR_CONSISTENCY_M = 1e-9
+
+
+def _finite(value):
+    if type(value) not in (float, int):  # also reject bool and numeric strings
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _point(pose):
+    p = getattr(pose, 'position', None)
+    values = tuple(getattr(p, axis, None) for axis in 'xyz')
+    return values if all(map(_finite, values)) else None
+
+
+def _declared(result, marker):
+    """Return (inspect measurements, diagnostic). Legacy mocks lack metadata."""
+    outcome = getattr(result, 'outcome', None)
+    if type(outcome) is not int:
+        return False, 'missing or invalid outcome'
+    if outcome != 0:
+        return False, None
+    if getattr(result, marker, None) is not True:
+        return False, 'declared success but %s is not true (phantom success)' % marker
+    for name, expected in (('error_code', 0), ('status', STATUS_SUCCESS)):
+        got = getattr(result, name, _MISSING)
+        if got is not _MISSING and (type(got) is not int or got != expected):
+            return False, 'declared success contradicts %s' % name
+    return True, None
+
+
+def _distance(pose, field, target, tolerance):
+    """Return (distance or None, diagnostic or None); no extrapolated targets."""
+    bound = target is not None or tolerance is not None
+    if not bound and pose is _MISSING:
+        return None, None
+    point = _point(pose)
+    if point is None:
+        return None, 'declared success but %s has no finite XYZ measurement' % field
+    if not bound:
+        return None, None
+    if (type(target) not in (list, tuple) or len(target) != 3
+            or not all(map(_finite, target))):
+        return None, 'missing or invalid commanded XYZ'
+    if not _finite(tolerance) or tolerance <= 0:
+        return None, 'tolerance must be finite and positive'
+    distance = math.dist(point, target)
+    if not math.isfinite(distance):
+        return None, 'non-finite distance from commanded XYZ'
+    return distance, None
 
 
 def check_pick(result):
-    """PickObject.Result declared success -> grasp_attached must be true.
-
-    Returns None when the contract holds, else a human-readable violation
-    for the typed ERR_SKILL_CONTRACT_VIOLATION failure chain.
-    """
-    if getattr(result, 'outcome', None) != 0:
-        return None
-    if not getattr(result, 'grasp_attached', False):
-        return ('declared SUCCEEDED but grasp_attached is not true '
-                '(default-Result phantom-success shape)')
+    """Require the grasp marker and reject any non-finite pose supplied."""
+    inspect, violation = _declared(result, 'grasp_attached')
+    if not inspect:
+        return violation
+    for field in ('object_pose_before', 'object_pose_after'):
+        pose = getattr(result, field, _MISSING)
+        if pose is not _MISSING and _point(pose) is None:
+            return 'declared success but %s has no finite XYZ measurement' % field
     return None
 
 
 def check_place(result, place_position=None, tolerance_m=None):
-    """PlaceObject.Result declared success -> released must be true and,
-    when the executor supplies the commanded place position and tolerance,
-    the measured object_pose_after must sit within tolerance of it."""
-    if getattr(result, 'outcome', None) != 0:
-        return None
-    if not getattr(result, 'released', False):
-        return ('declared SUCCEEDED but released is not true '
-                '(default-Result phantom-success shape)')
-    if place_position is not None and tolerance_m is not None:
-        pose = getattr(result, 'object_pose_after', None)
-        if pose is None:
-            return 'declared SUCCEEDED but object_pose_after is missing'
-        pos = [pose.position.x, pose.position.y, pose.position.z]
-        err = _dist3(pos, place_position)
-        if err > tolerance_m:
-            return ('declared SUCCEEDED but object_pose_after settled %.4fm '
-                    'from the commanded place pose (tolerance %.4fm)'
-                    % (err, tolerance_m))
+    """Require confirmed release and validate the drop against the task goal."""
+    inspect, violation = _declared(result, 'released')
+    if not inspect:
+        return violation
+    distance, violation = _distance(getattr(result, 'object_pose_after', _MISSING),
+                                    'object_pose_after', place_position, tolerance_m)
+    if violation:
+        return violation
+    if distance is not None and distance > tolerance_m:
+        return ('declared SUCCEEDED but object_pose_after settled %.9gm '
+                'from the commanded place pose (tolerance %.9gm)' % (distance, tolerance_m))
     return None
 
 
-def check_verify(result):
-    """VerifyObject.Result declared VERIFIED -> has_measured_pose must be
-    true (a verification without a measurement is a phantom)."""
-    if getattr(result, 'outcome', None) != 0:
-        return None
-    if not getattr(result, 'has_measured_pose', False):
-        return ('declared VERIFIED but has_measured_pose is not true '
-                '(default-Result phantom-success shape)')
+def check_verify(result, *, expected_position=None, tolerance_m=None):
+    """Check actual XYZ, the reported error, and the verifier's own verdict.
+
+    The live executor always supplies the commanded XYZ and tolerance. Callers
+    without these values can check metadata, but cannot certify geometric fit.
+    """
+    inspect, violation = _declared(result, 'has_measured_pose')
+    if not inspect:
+        return violation
+    verified = getattr(result, 'verified', _MISSING)
+    if (expected_position is not None or verified is not _MISSING) and verified is not True:
+        return 'declared VERIFIED but verified is not true'
+    reported = getattr(result, 'position_error_m', None)
+    if not _finite(reported) or reported < 0:
+        return 'position_error_m must be finite and nonnegative'
+    distance, violation = _distance(getattr(result, 'measured_pose', _MISSING),
+                                    'measured_pose', expected_position, tolerance_m)
+    if violation:
+        return violation
+    if distance is not None:
+        if reported > tolerance_m or distance > tolerance_m:
+            return 'verification error exceeds tolerance (measured %.9gm, reported %.9gm, cap %.9gm)' % (
+                distance, reported, tolerance_m)
+        if not math.isclose(distance, reported, rel_tol=0., abs_tol=_ERROR_CONSISTENCY_M):
+            return 'position_error_m contradicts measured_pose (%.9gm vs %.9gm)' % (
+                reported, distance)
     return None

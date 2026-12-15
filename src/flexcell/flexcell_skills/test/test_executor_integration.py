@@ -205,8 +205,11 @@ def test_resume_partial_demo_skips_verified_a_and_executes_b_with_replay(tmp_pat
         'PICK': [(_skill_result(), None)],
         'PLACE': [(SimpleNamespace(outcome=0, error_code=0, detail='placed', evidence_id='p',
                     released=True, object_pose_after=_pose(.25, .05)), None)],
-        'VERIFY': [(SimpleNamespace(outcome=0, error_code=0, detail='measured', evidence_id='v',
-                    has_measured_pose=True, position_error_m=.002), None)],
+        'VERIFY': [(SimpleNamespace(
+            outcome=0, error_code=0, detail='measured', evidence_id='v-' + target,
+            has_measured_pose=True, verified=True, position_error_m=.002,
+            measured_pose=_pose(x + .002, y)), None)
+            for target, x, y in [('a', .12, -.15), ('b', .25, .05)]],
     }
     node = _make_fsm(str(tmp_path), _make_demo_call(script, calls))
     node._policy = ResumePolicy(FSMPolicy())
@@ -396,6 +399,7 @@ class TestSingleTaskPolicySeam(unittest.TestCase):
                                        object_pose_after=_pose(0.12, -0.15)), None)],
             'VERIFY': [(SimpleNamespace(outcome=0, error_code=0, detail='verified',
                                         evidence_id='verify', has_measured_pose=True,
+                                        verified=True, measured_pose=_pose(.122, -.15),
                                         position_error_m=0.002), None)],
         }
         node = _make_fsm(self.tmp, _make_demo_call(script, calls))
