@@ -152,6 +152,8 @@ def rejection_canonical_code(reason):
     from flexcell_skills.contracts.error_codes import (
         ERR_INTERNAL, ERR_INVALID_GOAL, ERR_OBJECT_NOT_FOUND, ERR_NOT_CARRIED,
         ERR_SAFETY_REJECTED, ERR_STALE_WORLD)
+    if (reason or '').startswith('recovery_'):
+        return ERR_SAFETY_REJECTED
     return {
         'action_not_allowed': ERR_SAFETY_REJECTED,
         'unknown_target': ERR_INVALID_GOAL,

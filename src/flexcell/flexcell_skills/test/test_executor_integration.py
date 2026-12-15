@@ -161,7 +161,12 @@ def _make_demo_call(script, calls):
         seen = sum(1 for c in calls
                    if ('OBSERVE' if c.split('(')[0].startswith('REOBSERVE')
                        else c.split('(')[0].split('_')[0]) == key)
-        return seq[min(len(seq) - 1, seen - 1)]
+        reply, error = seq[min(len(seq) - 1, seen - 1)]
+        # A repeated script entry stands for a NEW observation, not the same
+        # ROS action response. Explicit ids still let tests model stale replies.
+        if key == 'OBSERVE' and reply is not None and reply.evidence_id == 'ev':
+            reply = SimpleNamespace(**dict(vars(reply), evidence_id=f'obs-{seen}'))
+        return reply, error
 
     return _demo_call
 

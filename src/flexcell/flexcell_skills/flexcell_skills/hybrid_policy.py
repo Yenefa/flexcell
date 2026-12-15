@@ -11,6 +11,7 @@ import math
 from dataclasses import replace
 
 from flexcell_skills.canonical_state import serialize_envelope
+from flexcell_skills.contracts.recovery_guard import validate_recovery
 from flexcell_skills.contracts.safety_gate import validate
 from flexcell_skills.decision_policy import (
     ACTION_ABORT, Decision, DecisionPolicy, FSMPolicy, PolicyStateError)
@@ -19,7 +20,7 @@ from flexcell_skills.llm_policy import LLMPolicy  # compatibility re-export
 
 class HybridRouter(DecisionPolicy):
     name = 'hybrid'
-    version = '1.1'
+    version = '1.2'
 
     def __init__(self, fast, slow, threshold=0.7, fallback=None, require_calibration=True):
         self._threshold = float(threshold)
@@ -46,6 +47,8 @@ class HybridRouter(DecisionPolicy):
             try:
                 d = policy.decide(world, goal, constraints, history)
                 ok, reason = validate(d, goal, canonical, constraints)
+                if ok:
+                    ok, reason = validate_recovery(d, history, constraints)
                 confidence = float(d.confidence)
                 if not math.isfinite(confidence) or not 0 <= confidence <= 1:
                     ok, reason = False, 'invalid_confidence'

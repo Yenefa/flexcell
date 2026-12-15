@@ -63,15 +63,14 @@ from flexcell_skills.contracts.safety_gate import (
     destination_clear, metrics as safety_metrics,
     rejection_canonical_code,
     sanitize as sanitize_decision, validate)
-from flexcell_skills.contracts.recovery import (
-    RECIPE_PICK, RECIPE_VERIFY, recovery_eligible)
+from flexcell_skills.contracts.recovery_guard import (
+    BUDGET_EXHAUSTED, review_recovery)
 from flexcell_skills.contracts.skill_result import previous_skill_result
 from flexcell_skills.contracts.task_result import task_abort_detail
 from flexcell_skills.decision_policy import (
     ACTION_ABORT, ACTION_OBSERVE, ACTION_PICK, ACTION_PLACE, ACTION_VERIFY,
     Constraints, Decision, FSMPolicy, HistoryRecord, PolicyStateError,
-    TaskGoal, RC_BUDGET_EXHAUSTED, RC_OBSERVE_FAILED, RC_RECOVERABLE_RETRY,
-    RC_VERIFY_BUDGET_EXHAUSTED, RC_VERIFY_MISMATCH_RETRY)
+    TaskGoal)
 
 R = RunPickPlace.Result
 
@@ -834,11 +833,14 @@ class TaskFsmServer(Node):
                 # the gate's rejection record and the regular decision log -
                 # compute them before the gate
                 prev = last_skill_result
-                recovery_audit = None
+                review = review_recovery(decision, history, constraints)
+                recovery_audit = review.audit()
                 world_dict = (json.loads(world_canonical)
                               if world_canonical is not None else None)
                 gate_ok, gate_reason = validate(decision, goal_obj, world_dict,
                                                 constraints)
+                if gate_ok:
+                    gate_ok, gate_reason = review.ok, review.reason
                 if gate_ok and decision.action == ACTION_PICK:
                     gate_ok, gate_reason = destination_clear(
                         world_dict, decision.target, zones[zone_of[decision.target]])
@@ -872,6 +874,8 @@ class TaskFsmServer(Node):
                     code = (result_type.ERR_OBJECT_NOT_FOUND
                             if canonical == ERR_OBJECT_NOT_FOUND
                             else result_type.ERR_SAFETY_REJECTED)
+                    if gate_reason == BUDGET_EXHAUSTED:
+                        code = result_type.ERR_RECOVERY_EXHAUSTED
                     return finish(result_type.OUTCOME_FAILED, code,
                                   'safety gate rejected %s on %r: %s'
                                   % (decision.action, decision.target,
@@ -882,28 +886,6 @@ class TaskFsmServer(Node):
                 # skill goal (issue #6 §2.6)
                 assert dispatch_view == {'action': decision.action,
                                          'target': decision.target}
-                recovery_audit = None
-                if (history and decision.reason_code in (
-                        RC_RECOVERABLE_RETRY, RC_VERIFY_MISMATCH_RETRY,
-                        RC_BUDGET_EXHAUSTED)):
-                    last_rec = history[-1]
-                    recovery_audit = {
-                        'recipe': (RECIPE_PICK
-                                   if decision.reason_code == RC_RECOVERABLE_RETRY
-                                   else (RECIPE_VERIFY
-                                         if decision.reason_code == RC_VERIFY_MISMATCH_RETRY
-                                         else 'BUDGET_EXHAUSTED')),
-                        'eligible': recovery_eligible(
-                            last_rec.action, last_rec.error_code,
-                            last_rec.outcome),
-                        'error_code': int(last_rec.error_code),
-                        'canonical_error_code': (
-                            prev['canonical_error_code'] if prev else None),
-                        'attempt': (vattempt
-                                    if decision.reason_code == RC_VERIFY_MISMATCH_RETRY
-                                    else attempt),
-                        'budget_cap': constraints.recovery_budget,
-                    }
                 self._decision_log.write({
                     'run_id': run_id, 'scenario_id': scenario,
                     'seq': decision_seq,
@@ -919,7 +901,7 @@ class TaskFsmServer(Node):
                     'observe_evidence_id': last_observe_evidence,
                     'decide_latency_ms': d_ms,
                     'policy_trace': decision.policy_trace,
-                    'dispatched': True,
+                    'dispatched': decision.action not in (ACTION_ABORT, 'WAIT'),
                     'safety_rejection': None,
                 })
 
@@ -930,10 +912,13 @@ class TaskFsmServer(Node):
 
                 # ---------------- OBSERVE (leg start / recovery) ----------------
                 if decision.action == ACTION_OBSERVE:
-                    if decision.reason_code == RC_RECOVERABLE_RETRY:
+                    # Only actual history determines which refresh this is. A
+                    # fabricated VERIFY reason must not discard a PICK refresh.
+                    verify_refresh = review.refresh_for == ACTION_VERIFY and not review.probe
+                    if review.refresh_for == ACTION_PICK:
                         trace.append('RECOVERY:REOBSERVE+RETRY(after %s)' % last_fail_label)
                         label = 'REOBSERVE_%s' % tag
-                    elif decision.reason_code == RC_VERIFY_MISMATCH_RETRY:
+                    elif verify_refresh:
                         trace.append('RECOVERY:REOBSERVE+REVERIFY(after %s)' % last_fail_label)
                         label = 'REOBSERVE_%s' % tag
                     else:
@@ -951,7 +936,7 @@ class TaskFsmServer(Node):
                                     if r is not None else None),
                         detail=(err or getattr(r, 'detail', '')),
                         evidence_id=o_evidence)
-                    if decision.reason_code == RC_VERIFY_MISMATCH_RETRY:
+                    if verify_refresh:
                         # frozen behavior: the verify-path reobserve result is
                         # ignored - the re-verify decides
                         history.append(HistoryRecord(
@@ -961,10 +946,11 @@ class TaskFsmServer(Node):
                             evidence_id=o_evidence))
                         continue
                     o_ok = (err is None and r is not None and
-                            o_outcome == Observe.Result.OUTCOME_SUCCEEDED)
+                            o_outcome == Observe.Result.OUTCOME_SUCCEEDED and
+                            int(r.error_code) == Observe.Result.ERR_NONE)
                     steps.append({'state': label, 'skill': 'observe',
                                   'ok': o_ok, 'error': err or '', 'attempt': attempt})
-                    if err or o_outcome != Observe.Result.OUTCOME_SUCCEEDED:
+                    if not o_ok:
                         if goal_handle.is_cancel_requested:
                             return finish(result_type.OUTCOME_CANCELED,
                                           result_type.ERR_CANCELED,
@@ -982,8 +968,7 @@ class TaskFsmServer(Node):
                         zone.center.x, zone.center.y, zone.center.z = zones['task_place']
                         world.zones = [z for z in world.zones if z.id != 'task_place'] + [zone]
                     last_world_revision = int(r.world_state.revision)
-                    # Observe.action carries no evidence_id field - defensive
-                    # getattr keeps the decision log honest if it is added later
+                    # A retry must bind to this skill response, not the revision.
                     last_observe_evidence = getattr(r, 'evidence_id', '')
                     history.append(HistoryRecord(
                         action=ACTION_OBSERVE, target=decision.target,
