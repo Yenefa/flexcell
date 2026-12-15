@@ -58,3 +58,37 @@ python3 src/flexcell/flexcell_skills/test/test_episode_audit.py
 
 源文件哈希只能与另存的可信摘要比对，不能证明来源。旧记录没保存独立测量坐标时，`reported_error_m`
 仅表示终态自报值，不能仅凭它复算距离。新代码会改变运行指纹；线上资格需要重新验证。
+
+## 95 号批次报告：不让缺失行抬高成功率
+
+完整批次和指定目录的含义不同。新批次需一起保存 `<批次>.jsonl`、
+`batch_plans/<批次>.json` 和所有同名原生记录。运行 `python3 setup/95_metrics_report.py --batch <批次>.jsonl --require-plan`。
+它从协议重建场景顺序、种子和槽位，核对计划哈希、记录哈希、终态回执、运行指纹、策略、标签与动作历史。
+S4 要同时满足批次标签、指定目标和放置坐标、实际 PLACE 失败；计划内的 hybrid 组还从每一步重算路由统计。
+这是**文件之间的一致性检查**。计划不是时间戳签名，不能靠它证明归档没被整套替换、随机种子实际用于物理扰动、
+或者某个后端当前仍可用。基线准入仍由 94 号流程负责。
+
+```bash
+export PYTHONPATH="$PWD/src/flexcell/flexcell_skills"
+
+# 旧记录按显式目录重定位。整批 5 条都有记录；3/5 是当时的执行结果，不是模型重现率。
+# 没有固定后端重放，预期 REPORT: INCOMPLETE，退出 1。
+p=setup/acceptance/m3_deepseek_20261001/confirmed_release_s1
+python3 setup/95_metrics_report.py --store "$p/episodes" --batch "$p/batch_original.jsonl"
+
+# 原始批次第 3 行是客户端超时，没有对应执行记录。预期退出 1，
+# 可预览 2 条，整批不生成成功率、置信区间或延迟分位数。
+p=setup/acceptance/m3_online_v2_20260930/fsm_s3_s4
+python3 setup/95_metrics_report.py --store "$p/episodes" --batch "$p/batch_original.jsonl"
+
+python3 src/flexcell/flexcell_skills/test/test_episode_batch.py
+```
+
+- 一次真实失败计入分母；`HARNESS_ERROR`、行数不足、重复身份、同一槽位重复、散列或终态不符、
+  内容损坏则整批 `scores withheld`。完整的执行失败也可以有完全一致的 FSM 重放。
+- 历史汇总没有计划时只能做描述；`--require-plan` 禁止这种降级。只指定 `--store` 看到的是人为选择的文件集合，
+  不保证筛选前的批次完整。不要用它绕过缺失行。旧汇总不再跨目录跟随任意绝对路径。
+- 冻结模型的输入样例单列，不算机器人执行。仅接受同一冻结身份、文件哈希和逐步决策匹配的重放来源；
+  反事实结果不能充当同模型重放。安全拒绝单列，不把没有可重放样本的集合判成通过。
+- 95 的退出码：0 表示报告完整性通过，不表示每次任务成功；1 为失败或不完整；2 为没有可读候选或参数错误。
+  自测中的计划是包裹历史记录的临时测试夹具，不是新执行批次。

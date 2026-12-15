@@ -13,7 +13,7 @@ no hand-written PASS lines anywhere.  Per scenario cell it reports:
 
 Usage (ROS env sourced):
   python3 setup/95_metrics_report.py [--store DIR] [--batch FILE.jsonl]
-      [--out report.md] [--min-cell 50]
+      [--require-plan] [--out report.md] [--min-cell 50]
 
 --batch restricts the report to one scenario-runner batch summary (the
 audit-compliant way to keep benchmark numbers from mixing with dev-iteration
@@ -25,20 +25,24 @@ S4 therefore gets its cell from --batch metadata, applied to the loaded record
 in memory. Without --batch it remains dev/pick_place_v1, as does an ordinary
 single-object task; neither the episode bytes nor CELL_OF_SCENARIO are changed.
 
-Exit 0 = report PASS for replay integrity only; model replay is INCOMPLETE.
+--require-plan rejects unplanned batches. Report integrity is distinct from
+baseline qualification; an intact failure stays in the denominator. Incomplete
+or unbound rows veto aggregate scores instead of quietly reducing the sample.
+Exit 0 = report PASS for integrity only; absent model replay is INCOMPLETE.
 Sample targets are width warnings, not statistical-power guarantees.
 """
 import argparse
-import glob
 import hashlib
 import json
 import os
+from pathlib import Path
 import sys
 
-from flexcell_skills.contracts.episode import replay_episode
+from flexcell_skills.contracts.episode_audit import audit_episode, replay_diagnostics
+from flexcell_skills.contracts.episode_batch import read_sources
+from flexcell_skills.contracts.receipt_json import loads, same_typed
 from flexcell_skills.contracts.metrics import (
     aggregate_safety, latency_summary, wilson)
-from flexcell_skills.decision_policy import FSMPolicy
 
 # canonical scenario-id -> benchmark cell (§4.2).  Anything else is a dev
 # iteration and reported separately so it can never pollute a cell.
@@ -53,8 +57,6 @@ CELL_OF_SCENARIO = {
     's7_perturb_v1': 'S7',
 }
 
-POLICY = FSMPolicy()
-
 
 def cell_of(record):
     scenario = record.get('scenario_id', 'unknown')
@@ -67,46 +69,88 @@ def cell_of(record):
     label = ('%s:%s' % (protocol.get('id', 'unknown'), protocol.get('sha256', 'unknown'))
              if protocol else 'protocol-v1-legacy')
     profile = record.get('runtime_fingerprint') or 'unfingerprinted'
+    if not isinstance(profile, str):
+        raise ValueError('invalid runtime identity')
     if record.get('record_kind') == 'MODEL_INPUT_FIXTURE':
         arm = 'dev/MODEL_INPUT_FIXTURE/' + arm
     return arm + ' @ ' + label + ' / runtime=' + profile
 
 
-def load_episodes(store, batch, problems=None):
-    """Return [(path, record)] - filtered to one batch when given.
-
-    Unreadable records are reported to stderr and appended to `problems` so the
-    caller can fail the verdict instead of shrinking the denominator silently.
-    """
+def load_episodes(store, batch, problems=None, *, require_plan=False):
+    """Load intact rows. A caller cannot ignore errors and score a subset."""
+    items, batch_rows, errors = read_sources(store, batch, require_plan=require_plan)
     if batch:
-        paths = []
-        batch_rows = {}
-        with open(batch) as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                row = json.loads(line)
-                p = row.get('episode')
-                if p:
-                    paths.append(p)
-                    batch_rows[p] = row
-    else:
-        paths = sorted(glob.glob(os.path.join(store, '*.json')))
-    out = []
-    for p in paths:
-        try:
-            with open(p) as fh:
-                rec = json.load(fh)
-                if batch:
-                    rec['benchmark_cell'] = batch_rows[p]['scenario']
-                out.append((p, rec))
-        except (OSError, ValueError) as exc:
-            message = 'unreadable episode %s: %s' % (p, exc)
-            print('WARN: ' + message, file=sys.stderr)
-            if problems is not None:
-                problems.append(message)
-    return out
+        # S4 is a property of the verified summary row, never a self-label
+        # in the native episode. Only admitted rows can populate batch_rows.
+        for p, rec in items:
+            rec['benchmark_cell'] = batch_rows[p]['scenario']
+    if errors and problems is None:
+        raise ValueError('; '.join(errors))
+    if problems is not None:
+        problems.extend(errors)
+    return items
+
+
+def _fixture(rec):
+    """Only input-only recordings may use the no-robot metrics path."""
+    steps = rec['steps']
+    if (not same_typed(rec['EpisodeSchemaVersion'], 1) or not isinstance(steps, list)
+            or not 2 <= len(steps) <= 64 or 'incomplete_step' in rec
+            or not same_typed(rec['final_state'], {'outcome': 'NOT_EXECUTED'})
+            or rec['policy']['name'] != 'llm' or not rec['model_freeze']['identity']
+            or any(s['executor_result'] is not None or not same_typed(s['seq'], i)
+                   or not isinstance(s['policy_output'], dict)
+                   or (s['policy_input']['world_state_canonical'] is None) != (i == 1)
+                   for i, s in enumerate(steps, 1))):
+        raise ValueError('invalid model input fixture')
+
+
+def _model_index(path):
+    data = loads(Path(path).read_text(encoding='utf-8'))
+    if (not same_typed(data['schema_version'], 1) or
+            data['comparison_fields'] != ['action', 'target', 'reason_code'] or
+            not isinstance(data['episodes'], list) or not data['episodes']):
+        raise ValueError('unsupported or empty model replay')
+    if data['mode'] != 'SAME_FROZEN_MODEL_REPLAY':
+        raise ValueError('counterfactual evaluation cannot satisfy model replay integrity')
+    freeze = dict(data['freeze'])
+    identity = freeze.pop('identity')
+    if hashlib.sha256(json.dumps(freeze, sort_keys=True).encode()).hexdigest() != identity:
+        raise ValueError('invalid frozen backend digest')
+    index = {}
+    for entry in data['episodes']:
+        key = entry['episode_sha256']
+        if key in index:
+            raise ValueError('duplicate replay source digest')
+        index[key] = dict(entry, freeze=data['freeze'])
+    return index
+
+
+def _model_check(rec, result):
+    replayed, steps = result['steps'], rec['steps']
+    if (not same_typed(rec.get('model_freeze'), result['freeze'])
+            or rec['run_id'] != result['run_id']
+            or result['same_frozen_model'] is not True
+            or not same_typed([r['seq'] for r in replayed], [s['seq'] for s in steps])):
+        raise ValueError('model replay identity or step sequence mismatch')
+    checks = []
+    for row, step in zip(replayed, steps):
+        if not same_typed(row['recorded'], step['policy_output']):
+            raise ValueError('model replay source decision mismatch')
+        got = row['replayed']
+        trace = got.get('policy_trace') or {}
+        bootstrap = step['policy_input']['world_state_canonical'] is None
+        usable = ((trace.get('source') == 'fsm' and trace.get('fallback') is True)
+                  if bootstrap else
+                  (trace.get('source') == rec['policy']['name'] and trace.get('fallback') is False))
+        if (row['model_called'] is not (not bootstrap) or
+                row['model_success'] is not (usable and not bootstrap)):
+            raise ValueError('model call attribution mismatch')
+        checks.append(usable and all(same_typed(got[k], step['policy_output'][k])
+                                     for k in ('action', 'target', 'reason_code')))
+    if not any(row['model_called'] for row in replayed):
+        raise ValueError('empty model decision denominator')
+    return sum(not ok for ok in checks), len(checks)
 
 
 def episode_rows(episodes, model_replay=None, problems=None):
@@ -114,62 +158,52 @@ def episode_rows(episodes, model_replay=None, problems=None):
     cells = {}
     problems = list(problems or [])
     for path, rec in episodes:
-        scenario = rec.get('scenario_id', 'unknown')
-        cell = cell_of(rec)
-        final = rec.get('final_state', {})
-        steps = rec.get('steps', [])
-        lat = [float(s['decide_latency_ms']) for s in steps
-               if s.get('decide_latency_ms') is not None
-               and s.get('decide_latency_clock') == 'perf_counter_ns']
+        try:
+            if rec.get('record_kind') == 'MODEL_INPUT_FIXTURE':
+                _fixture(rec)
+            else:
+                audit_episode(rec)
+            scenario = rec['scenario_id']
+            cell = cell_of(rec)
+            final = rec['final_state']
+            steps = rec['steps']
+            lat = [float(s['decide_latency_ms']) for s in steps
+                   if s.get('decide_latency_ms') is not None
+                   and s.get('decide_latency_clock') == 'perf_counter_ns']
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+            problems.append('%s: invalid evidence: %s' % (os.path.basename(path), exc))
+            continue
         replay_status = 'NOT_RUN'
         try:
-            if rec.get('policy', {}).get('name') == 'fsm':
-                replayed = replay_episode(rec, POLICY)
-                diverged = sum(1 for r in replayed if not r['ok'])
-                replayed_n = len(replayed)
-                replay_status = 'PASS' if replayed_n > 0 and diverged == 0 else 'FAIL'
+            if rec['policy']['name'] in ('fsm', 'fsm+resume'):
+                diagnostics = replay_diagnostics(rec)
+                diverged = len(diagnostics.get('drift', []))
+                replayed_n = diagnostics['checked']
+                replay_status = {'NOT_RUN': 'NOT_RUN', 'DRIFT': 'FAIL',
+                                 'EXACT': 'PASS'}[diagnostics['status']]
             else:
                 diverged, replayed_n = 0, 0
-                digest = hashlib.sha256(open(path, 'rb').read()).hexdigest()
-                result = (model_replay or {}).get(digest)
+                result = (model_replay or {}).get(getattr(rec, 'sha256', None))
                 if result is not None:
-                    replayed = result['steps']
-                    identity = rec.get('model_freeze', {}).get('identity')
-                    if (not identity or identity != result['freeze_identity']
-                            or not result['same_frozen_model']
-                            or [r['seq'] for r in replayed] != [r['seq'] for r in steps]):
-                        raise ValueError('model replay identity or step sequence mismatch')
-                    checks = []
-                    for row, step in zip(replayed, steps):
-                        if row['recorded'] != step['policy_output']:
-                            raise ValueError('model replay source decision mismatch')
-                        got = row['replayed']
-                        usable = (step['policy_input']['world_state_canonical'] is None or
-                                  not (got.get('policy_trace') or {}).get('fallback', True))
-                        checks.append(usable and all(got.get(k)==step['policy_output'].get(k)
-                                                     for k in ('action', 'target', 'reason_code')))
-                    diverged = sum(not ok for ok in checks)
-                    replayed_n = len(replayed)
+                    diverged, replayed_n = _model_check(rec, result)
                     replay_status = 'PASS' if replayed_n and not diverged else 'FAIL'
         except Exception as exc:  # noqa: BLE001 - report, don't die
             diverged, replayed_n = -1, 0
+            replay_status = 'FAIL'
             problems.append('%s: replay error %r' % (os.path.basename(path), exc))
-        if rec.get('EpisodeSchemaVersion') != 1:
-            problems.append('%s: unknown EpisodeSchemaVersion'
-                            % os.path.basename(path))
         row = {
             'path': os.path.basename(path),
             'scenario': scenario,
+            'policy_name': rec['policy']['name'],
             'record_kind': rec.get('record_kind'),
             'outcome': str(final.get('outcome')),
             'steps': len(steps),
             'latency_ms': lat,
             'latency_unmeasured': len(steps) - len(lat),
             'safety': final.get('safety'),
-            # a planted-proposal episode (safety_rejected>=1) records the
-            # PLANTED decision, not a policy output - replay divergence is
-            # the signature of the gate working, so these are gate evidence,
-            # not policy traces, and stay out of the integrity denominator
+            # Rejection counters are bound to actual terminal gate events
+            # by audit_episode. A rejection is not proof the proposal was
+            # planted; keep this legacy exclusion explicit in the denominator.
             'is_safety_record': isinstance(final.get('safety'), dict)
             and int(final['safety'].get('rejected', 0)) > 0,
             'replay_ok': replay_status == 'PASS',
@@ -186,7 +220,29 @@ def report(episodes, min_cell, model_replay=None, problems=None):
     lines = ['# FlexCell benchmark metrics report', '',
              'generated from the replay store; every number regenerates - '
              'no hand-written PASS lines.', '']
+    if not episodes and not problems:
+        problems.append('no episode inputs')
+    if model_replay and not any(getattr(rec, 'sha256', None) in model_replay
+                                and rec.get('policy', {}).get('name') == 'llm'
+                                for _, rec in episodes if isinstance(rec.get('policy'), dict)):
+        problems.append('no model replay entry bound to a selected model episode')
+    if problems:
+        lines += ['## Individual records (preview only; scores withheld)', '']
+        for cell in sorted(cells):
+            for row in cells[cell]:
+                lines.append('- %s: outcome=%s replay=%s' % (
+                    row['path'], row['outcome'], row['replay_status']))
+        lines += ['', '## Problems'] + ['- ' + problem for problem in problems]
+        lines += ['', 'REPORT: FAIL (source integrity; scores withheld)']
+        return '\n'.join(lines), 'FAIL'
+    if any(getattr(rec, 'binding', '') == 'PLANNED' for _, rec in episodes):
+        lines += ['Batch plan and episode bindings checked. Report integrity is NOT baseline qualification.', '']
+    elif any(getattr(rec, 'binding', '') == 'UNPLANNED' for _, rec in episodes):
+        lines += ['Unplanned historical summary: descriptive only; no fixed-window qualification.', '']
+    else:
+        lines += ['Store selection only: no predeclared denominator or qualification.', '']
     total_replay_bad = 0
+    total_eligible = 0
     total_replay_not_run = 0
     for cell in sorted(cells):
         rows = cells[cell]
@@ -202,6 +258,7 @@ def report(episodes, min_cell, model_replay=None, problems=None):
         total_replay_not_run += replay_not_run
         safety_records = sum(1 for r in rows if r['is_safety_record'])
         total_replay_bad += replay_bad
+        total_eligible += n - safety_records
         if all(r['record_kind'] == 'MODEL_INPUT_FIXTURE' for r in rows):
             lines.extend(['## ' + cell, '',
                           'Frozen model input fixtures; robot execution, physical success, and safety rates: NOT_RUN.', '',
@@ -235,7 +292,9 @@ def report(episodes, min_cell, model_replay=None, problems=None):
                         sum(r['replay_diverged_steps'] for r in replay_eligible),
                         safety_records))
         if replay_not_run:
-            lines.append('| model replay | NOT_RUN (%d episodes; pinned backend required) |' % replay_not_run)
+            facet = 'policy' if rows[0]['policy_name'] in ('fsm', 'fsm+resume') else 'model'
+            lines.append('| %s replay | NOT_RUN (%d episodes; matching policy or pinned backend required) |'
+                         % (facet, replay_not_run))
         sources = {}
         for _, rec in episodes:
             if cell_of(rec) != cell:
@@ -259,12 +318,8 @@ def report(episodes, min_cell, model_replay=None, problems=None):
                          % (r['path'], r['outcome'], r['steps'],
                             r['replayed_n'], flag))
         lines.append('')
-    if problems:
-        lines.append('## Problems')
-        lines.extend('- ' + p for p in problems)
-        lines.append('')
-    verdict = 'PASS' if total_replay_bad == 0 and not problems else 'FAIL'
-    if verdict == 'PASS' and total_replay_not_run:
+    verdict = 'PASS' if total_replay_bad == 0 else 'FAIL'
+    if verdict == 'PASS' and (total_replay_not_run or not total_eligible):
         verdict = 'INCOMPLETE'
     lines.append('REPORT: %s (%d episodes, %d replay-dirty)'
                  % (verdict, len(episodes), total_replay_bad))
@@ -273,8 +328,9 @@ def report(episodes, min_cell, model_replay=None, problems=None):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--store', default=os.path.expanduser(
-        '~/.ros/flexcell/episodes'))
+    ap.add_argument('--store', help='episode directory; relocates legacy batch basenames')
+    ap.add_argument('--require-plan', action='store_true',
+                    help='require --batch and its matching 94 plan sidecar')
     ap.add_argument('--batch', default=None,
                     help='restrict to one scenario-runner batch summary')
     ap.add_argument('--out', default=None, help='write markdown here')
@@ -283,26 +339,32 @@ def main():
     ap.add_argument('--model-replay-results', help='119_policy_eval same frozen model replay JSON')
     args = ap.parse_args()
 
+    if args.require_plan and not args.batch:
+        ap.error('--require-plan requires --batch')
+    if not args.batch and not args.store:
+        args.store = os.path.expanduser('~/.ros/flexcell/episodes')
+    if args.out and Path(args.out).suffix.lower() in ('.json', '.jsonl'):
+        ap.error('--out must not overwrite an evidence or batch JSON file')
     load_problems = []
-    episodes = load_episodes(args.store, args.batch, problems=load_problems)
-    if not episodes:
-        print('REPORT: FAIL (no episodes found in %s)' % args.store)
-        return 2
+    episodes = load_episodes(args.store, args.batch, problems=load_problems,
+                             require_plan=args.require_plan)
     model_replay = {}
     if args.model_replay_results:
-        data = json.load(open(args.model_replay_results))
-        if data.get('mode') != 'SAME_FROZEN_MODEL_REPLAY':
-            raise ValueError('counterfactual evaluation cannot satisfy model replay integrity')
-        freeze = dict(data['freeze'])
-        identity = freeze.pop('identity')
-        if hashlib.sha256(json.dumps(freeze, sort_keys=True).encode()).hexdigest() != identity:
-            raise ValueError('invalid frozen backend digest')
-        model_replay = {r['episode_sha256']: dict(r, freeze_identity=identity) for r in data['episodes']}
+        try:
+            model_replay = _model_index(args.model_replay_results)
+        except (ValueError, TypeError, KeyError, OSError, AttributeError,
+                RecursionError, OverflowError) as exc:
+            load_problems.append('invalid model replay: %s' % exc)
     text, verdict = report(episodes, args.min_cell, model_replay, load_problems)
     print(text)
     if args.out:
-        with open(args.out, 'w') as fh:
+        path = Path(args.out)
+        if path.is_symlink() or (path.exists() and path.stat().st_nlink > 1):
+            ap.error('--out may not be a linked file')
+        with path.open('w', encoding='utf-8') as fh:
             fh.write(text + '\n')
+    if not episodes:
+        return 2
     return 0 if verdict == 'PASS' else 1
 
 
