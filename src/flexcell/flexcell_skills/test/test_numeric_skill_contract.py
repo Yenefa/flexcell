@@ -25,6 +25,11 @@ def verify(r, target=ZERO, cap=CAP):
     return check_verify(r, expected_position=target, tolerance_m=cap)
 
 
+def mismatch(x=.1):
+    return NS(outcome=1, error_code=0, status=2, verified=False, has_measured_pose=True,
+              measured_pose=pose(x), position_error_m=x)
+
+
 class TestNumericResults(unittest.TestCase):
     def test_well_formed_controls(self):
         r = reply()
@@ -34,8 +39,56 @@ class TestNumericResults(unittest.TestCase):
 
     def test_typed_failure_does_not_become_contract_violation(self):
         for outcome in (1, 2, 3, 255):
-            for fn in (check_pick, check_place, verify):
+            # VERIFY outcome 1 is a measured mismatch, not a generic failure.
+            fns = (check_pick, check_place) if outcome == 1 else (check_pick, check_place, verify)
+            for fn in fns:
                 self.assertIsNone(fn(NS(outcome=outcome, error_code=2)))
+
+    def test_genuine_mismatch_is_a_valid_measurement(self):
+        r = mismatch()
+        self.assertIsNone(verify(r))
+        del r.status  # pre-status log adapter
+        self.assertIsNone(verify(r))
+        r = mismatch(math.hypot(.05, .05))
+        r.measured_pose = pose(.05, .05)
+        self.assertIsNone(verify(r))
+
+    def test_mismatch_boundary_is_strict_on_both_sources(self):
+        beyond = math.nextafter(CAP, math.inf)
+        self.assertIsNone(verify(mismatch(beyond)))
+        self.assertIsNotNone(verify(mismatch(CAP)))
+        for read, declared in ((beyond, CAP), (CAP, beyond), (.03, .03), (.1, .17), (.2, .1)):
+            r = mismatch(read)
+            r.position_error_m = declared
+            self.assertIsNotNone(verify(r))
+
+    def test_mismatch_requires_exact_flags_and_no_skill_error(self):
+        for name, values in [('has_measured_pose', (False, 1, '1', None)),
+                             ('verified', (True, 0, '0', None)), ('error_code', (22, False, '0')),
+                             ('status', (1, 4, 2., '2')), ('outcome', (True, 1., '1'))]:
+            for value in values:
+                r = mismatch()
+                setattr(r, name, value)
+                with self.subTest(name=name, value=value):
+                    self.assertIsNotNone(verify(r))
+        for field in ('has_measured_pose', 'verified', 'error_code', 'measured_pose',
+                      'position_error_m'):
+            r = mismatch()
+            delattr(r, field)
+            self.assertIsNotNone(verify(r))
+
+    def test_malformed_mismatch_cannot_justify_resume(self):
+        for x in BAD + (-.01,):
+            r = mismatch()
+            r.position_error_m = x
+            self.assertIsNotNone(verify(r))
+        for x in BAD:
+            for axis in 'xyz':
+                r = mismatch()
+                setattr(r.measured_pose.position, axis, x)
+                self.assertIsNotNone(verify(r))
+            self.assertIsNotNone(verify(mismatch(), target=(0., x, 0.)))
+            self.assertIsNotNone(verify(mismatch(), cap=x))
 
     def test_success_metadata_cannot_contradict_marker(self):
         for name, values in [('error_code', (1, False, '0', 0.)), ('status', (0, 2, True, None)),

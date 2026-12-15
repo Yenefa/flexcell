@@ -69,6 +69,13 @@ def verify():
             return check_verify(reply, expected_position=r['expected'], tolerance_m=r['tolerance_m'])
 
         if not success:
+            # Old textual MISMATCH logs have no wire status/error_code. The
+            # adapter supplies ERR_NONE for a measured verdict, not a claim
+            # about metadata absent from the underlying file.
+            reply.outcome, reply.verified = 1, False
+            reply.error_code = r.get('error_code', 0)
+            require(check() is None, 'genuine mismatch rejected: ' + key)
+            reply.outcome, reply.verified = 0, True
             # Negative control: forge "verified" with a zero error. The real
             # out-of-bounds coordinates must still defeat that contradiction.
             reply.position_error_m = 0.
@@ -91,6 +98,8 @@ def verify():
           (total, len(records), total - len(records)))
     print('Geometry accepted: %d/%d original positives; forged successes rejected: %d/%d' %
           (passed, passed, mismatch, mismatch))
+    print('Genuine MISMATCH geometry accepted: %d/%d (adapter supplies ERR_NONE)' %
+          (mismatch, mismatch))
     print('Deliberate numeric corruptions rejected: %d/%d (not independent field trials)' %
           (rejected, rejected))
 

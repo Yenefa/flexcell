@@ -240,6 +240,30 @@ def test_resume_does_not_accept_a_default_verifier_result(tmp_path):
     assert calls == ['OBSERVE_A', 'VERIFY_A(attempt=1)']
 
 
+def test_resume_cannot_recover_by_moving_after_a_false_mismatch(tmp_path):
+    # A malformed negative verdict can cause motion just as a malformed positive
+    # verdict can suppress motion. Neither is a valid completion probe.
+    for i, (x, reported) in enumerate(((.12, 0.), (.12, .1), (.22, math.nan), (.22, .12))):
+        world = _world_state()
+        world.objects[0].pose = _pose(.12, -.15)
+        calls = []
+        verdict = SimpleNamespace(
+            outcome=1, status=2, error_code=0, detail='mismatch', evidence_id='v',
+            has_measured_pose=True, verified=False, measured_pose=_pose(x, -.15),
+            position_error_m=reported)
+        script = {'OBSERVE': [(_skill_result(world_state=world), None)],
+                  'VERIFY': [(verdict, None)]}
+        root = tmp_path / str(i)
+        root.mkdir()
+        node = _make_fsm(str(root), _make_demo_call(script, calls))
+        node._policy = ResumePolicy(FSMPolicy())
+        result = node._execute_demo(_GoalHandle(RunDemo.Goal(scenario_id='resume_false_mismatch')))
+        assert result.outcome == 1
+        assert result.error_code == RunDemo.Result.ERR_SKILL_CONTRACT_VIOLATION
+        assert not result.object_a_at_zone
+        assert calls == ['OBSERVE_A', 'VERIFY_A(attempt=1)']
+
+
 class TestDemoAbortPath(unittest.TestCase):
 
     def setUp(self):

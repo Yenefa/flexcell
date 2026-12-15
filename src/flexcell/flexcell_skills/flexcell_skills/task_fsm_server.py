@@ -1187,7 +1187,10 @@ class TaskFsmServer(Node):
                                     if r is not None else None),
                         detail=(err or getattr(r, 'detail', '')),
                         evidence_id=getattr(r, 'evidence_id', '') if r else '')
-                    if v_ok:
+                    # Resume can turn a MISMATCH into a new PICK. Validate
+                    # that measurement before recording any recovery debt.
+                    if v_ok or (r is not None and
+                                int(r.outcome) == VerifyObject.Result.OUTCOME_MISMATCH):
                         violation = check_verify(
                             r, expected_position=(zx, zy, zz),
                             tolerance_m=constraints.verify_tolerance_m)

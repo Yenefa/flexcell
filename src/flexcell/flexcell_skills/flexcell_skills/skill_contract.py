@@ -1,9 +1,9 @@
-"""Executor-side checks on *declared* skill successes (issue #20).
+"""Executor-side checks on declared successes and VERIFY measurements.
 
 This is the consumer boundary, independent of producer-side measurement checks.
 A valid typed non-success still follows normal task recovery. A contradictory
-success returns a diagnostic for ERR_SKILL_CONTRACT_VIOLATION; never let a NaN
-comparison, malformed marker, or inconsistent scalar error certify a motion.
+measurement returns a diagnostic for ERR_SKILL_CONTRACT_VIOLATION; a false
+MISMATCH can also authorize motion when resuming a partly completed task.
 
 Native positions use ROS Pose.position.{x,y,z}. Task goals are numeric triples.
 The marker-only API remains available for old callers with no commanded pose.
@@ -11,9 +11,11 @@ The marker-only API remains available for old callers with no commanded pose.
 
 import math
 
-from flexcell_skills.contracts.error_codes import STATUS_SUCCESS
+from flexcell_skills.contracts.error_codes import STATUS_FAILURE, STATUS_SUCCESS
 
 _MISSING = object()
+# VerifyObject.action; keep this consumer independent of ROS imports.
+_VERIFY_MISMATCH = 1
 # Allows last-bit differences in distance calculation and canonical 1e-9 rounding.
 # This is NOT added to the configured task tolerance.
 _ERROR_CONSISTENCY_M = 1e-9
@@ -57,7 +59,7 @@ def _distance(pose, field, target, tolerance):
         return None, None
     point = _point(pose)
     if point is None:
-        return None, 'declared success but %s has no finite XYZ measurement' % field
+        return None, '%s has no finite XYZ measurement' % field
     if not bound:
         return None, None
     if (type(target) not in (list, tuple) or len(target) != 3
@@ -101,14 +103,31 @@ def check_place(result, place_position=None, tolerance_m=None):
 def check_verify(result, *, expected_position=None, tolerance_m=None):
     """Check actual XYZ, the reported error, and the verifier's own verdict.
 
-    The live executor always supplies the commanded XYZ and tolerance. Callers
-    without these values can check metadata, but cannot certify geometric fit.
+    Both VERIFIED and MISMATCH are claims about a measured pose. The live
+    executor supplies the goal and tolerance. Legacy unbound calls continue to
+    ignore non-success outcomes: they cannot certify a geometric mismatch.
     """
-    inspect, violation = _declared(result, 'has_measured_pose')
-    if not inspect:
-        return violation
+    outcome = getattr(result, 'outcome', None)
+    bound = expected_position is not None or tolerance_m is not None
+    mismatch = bound and type(outcome) is int and outcome == _VERIFY_MISMATCH
+    if mismatch:
+        if getattr(result, 'has_measured_pose', None) is not True:
+            return 'declared MISMATCH but has_measured_pose is not true'
+        if getattr(result, 'verified', None) is not False:
+            return 'declared MISMATCH but verified is not false'
+        # status is missing from some original logs and message doubles.
+        for name, expected in (('error_code', 0), ('status', STATUS_FAILURE)):
+            got = getattr(result, name, _MISSING)
+            if name == 'status' and got is _MISSING:
+                continue
+            if type(got) is not int or got != expected:
+                return 'declared MISMATCH contradicts %s' % name
+    else:
+        inspect, violation = _declared(result, 'has_measured_pose')
+        if not inspect:
+            return violation
     verified = getattr(result, 'verified', _MISSING)
-    if (expected_position is not None or verified is not _MISSING) and verified is not True:
+    if not mismatch and (bound or verified is not _MISSING) and verified is not True:
         return 'declared VERIFIED but verified is not true'
     reported = getattr(result, 'position_error_m', None)
     if not _finite(reported) or reported < 0:
@@ -118,7 +137,11 @@ def check_verify(result, *, expected_position=None, tolerance_m=None):
     if violation:
         return violation
     if distance is not None:
-        if reported > tolerance_m or distance > tolerance_m:
+        if mismatch and (reported <= tolerance_m or distance <= tolerance_m):
+            return ('declared MISMATCH within tolerance '
+                    '(measured %.9gm, reported %.9gm, cap %.9gm)' %
+                    (distance, reported, tolerance_m))
+        if not mismatch and (reported > tolerance_m or distance > tolerance_m):
             return 'verification error exceeds tolerance (measured %.9gm, reported %.9gm, cap %.9gm)' % (
                 distance, reported, tolerance_m)
         if not math.isclose(distance, reported, rel_tol=0., abs_tol=_ERROR_CONSISTENCY_M):
