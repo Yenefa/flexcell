@@ -21,12 +21,14 @@ Contract notes (ADR-002 / ratified ①):
 This module is pure python: no rclpy, no ROS msgs - offline testable.
 """
 
+from copy import deepcopy
 import json
 import math
 import os
 import time
 
 from flexcell_skills.canonical_state import SCHEMA_VERSION, deserialize_envelope
+from flexcell_skills.contracts.receipt_json import same_typed
 
 EPISODE_SCHEMA_VERSION = 1
 EPISODE_SCHEMA_VERSION_KEY = "EpisodeSchemaVersion"
@@ -118,6 +120,10 @@ class EpisodeRecorder:
         self._steps = []
         self._pending = None
         self._t_start = time.time()
+        self._fingerprint = os.environ.get('FLEXCELL_RUNTIME_FINGERPRINT')
+        self._metadata = {"final_state": {}, "injection_schedule": [],
+                          "benchmark_protocol": None}
+        self._interrupted = None
         self._frozen = None
 
     def begin_step(self, world_canonical, goal, constraints, history):
@@ -125,6 +131,10 @@ class EpisodeRecorder:
 
         world_canonical: canonical envelope bytes (str) or None (pre-observe).
         """
+        if self._pending is not None or self._interrupted is not None:
+            raise RuntimeError("begin_step would overwrite an unfinished decision")
+        self._frozen = None
+        self._metadata["final_state"] = {}
         self._pending = {
             "seq": len(self._steps) + 1,
             "policy_input": {
@@ -142,10 +152,14 @@ class EpisodeRecorder:
     def record_decision(self, decision, decide_latency_ms, clock=None):
         if self._pending is None:
             raise RuntimeError("record_decision before begin_step")
-        self._pending["policy_output"] = decision_to_dict(decision)
+        if self._pending["policy_output"] is not None:
+            raise RuntimeError("decision already recorded")
         latency = float(decide_latency_ms)
         if not math.isfinite(latency) or latency < 0:
             raise ValueError("decision latency must be finite and nonnegative")
+        # A frozen Decision may still point to mutable nested routing data.
+        self._pending["policy_output"] = _sanitize(decision_to_dict(decision))
+        self._frozen = None
         self._pending["decide_latency_ms"] = latency
         self._pending["decide_latency_clock"] = clock
 
@@ -155,19 +169,25 @@ class EpisodeRecorder:
         None = no skill dispatch happened for this decision (WAIT/ABORT)."""
         if self._pending is None:
             raise RuntimeError("record_executor_result before begin_step")
+        if self._pending["policy_output"] is None:
+            raise RuntimeError("record_executor_result before record_decision")
         self._pending["executor_result"] = {
             "outcome": int(outcome) if outcome is not None else None,
             "error_code": int(error_code) if error_code is not None else None,
             "detail": str(detail)[:200],
             "evidence_id": evidence_id,
-            "post_condition": post_condition,
+            "post_condition": deepcopy(post_condition),
         }
+        self._frozen = None
         self._steps.append(self._pending)
         self._pending = None
 
     def drop_pending(self):
-        """A step that never produced a result (canceled mid-flight)."""
-        self._pending = None
+        """Retain interrupted input/proposal separately, never as a result."""
+        if self._pending is not None:
+            self._interrupted = self._pending
+            self._pending = None
+            self._frozen = None
 
     def _first_canonical_state(self):
         """First non-null canonical world recorded in the steps.
@@ -183,33 +203,39 @@ class EpisodeRecorder:
         return None
 
     def to_dict(self, final_state=None, injection_schedule=None, protocol=None):
-        # idempotent: the episode is frozen on the first finalize so the
-        # stored bytes (and the end timestamp) are stable. One field is
-        # recomputed: a first finalize may happen before the first observe
-        # (bootstrap step), and the steps list keeps growing afterwards, so
-        # initial_world_state must follow the steps actually recorded.
-        if self._frozen is not None:
-            self._frozen["initial_world_state"] = self._first_canonical_state()
-            return self._frozen
-        self._frozen = _sanitize({
-            EPISODE_SCHEMA_VERSION_KEY: EPISODE_SCHEMA_VERSION,
-            "scenario_id": self._scenario_id,
-            "seed": self._seed,
-            "run_id": self._run_id,
-            "policy": self._policy,
-            "benchmark_protocol": protocol,
-            "runtime_fingerprint": os.environ.get('FLEXCELL_RUNTIME_FINGERPRINT'),
-            "injection_schedule": injection_schedule or [],
-            "initial_world_state": self._first_canonical_state(),
-            "steps": self._steps,
-            "final_state": final_state or {},
-            "env": env_snapshot(),
-            "timestamps": {
-                "start": self._t_start,
-                "end": time.time(),
-            },
-        })
-        return self._frozen
+        """Snapshot; idempotent until new evidence is recorded.
+
+        A pre-observe snapshot must not freeze later steps or the terminal.
+        The optional incomplete_step is *not* included in completed steps or
+        in replay. Old snapshots and caller-owned values must stay detached.
+        """
+        for key, value in (("final_state", final_state),
+                           ("injection_schedule", injection_schedule),
+                           ("benchmark_protocol", protocol)):
+            if value is not None:
+                clean = _sanitize(value)
+                if not same_typed(self._metadata[key], clean):
+                    self._metadata[key] = clean
+                    self._frozen = None
+        if self._frozen is None:
+            record = {
+                EPISODE_SCHEMA_VERSION_KEY: EPISODE_SCHEMA_VERSION,
+                "scenario_id": self._scenario_id,
+                "seed": self._seed,
+                "run_id": self._run_id,
+                "policy": self._policy,
+                "runtime_fingerprint": self._fingerprint,
+                "initial_world_state": self._first_canonical_state(),
+                "steps": self._steps,
+                "env": env_snapshot(),
+                "timestamps": {"start": self._t_start, "end": time.time()},
+                **self._metadata,
+            }
+            unfinished = self._pending or self._interrupted
+            if unfinished is not None:
+                record["incomplete_step"] = unfinished
+            self._frozen = _sanitize(record)
+        return deepcopy(self._frozen)
 
 
 def serialize_episode(record):
