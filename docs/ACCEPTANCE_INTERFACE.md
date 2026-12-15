@@ -1,8 +1,8 @@
 # Acceptance interface
 
 What the three task-level actions expose, what their fields mean, and how one run is
-judged. Everything below was read from the source on 2026-11-18; file and line
-references are given inline and indexed by claim in §8.
+judged. Action references below describe the 2026-11-18 interface. Sections 4.5 and 6
+describe the stricter offline receipt checker added on 2026-12-15.
 
 Scope: **simulation only**. This document defines an interface, not a result. It makes
 no success-rate claim.
@@ -178,29 +178,34 @@ is why the boundary in §7 says "simulation only".
 
 ### 4.5 What counts as PASS
 
-A run passes when the typed task result **agrees with at least one independent
-measurement**, and any second measurement agrees with the first. The checks are
-mechanical and live in `scripts/accept_run.py` (§6); this section states the rule, §6
-states what the tool actually reads.
+Every declared assignment needs its own measured result. A single success line
+for box B cannot stand in for box A. The runner, task server and skill server
+must refer to the same action and agree on the underlying numbers.
 
-1. the runner's `result.json` has `status == "PASS"`;
-2. `task.outcome == "OUTCOME_SUCCEEDED"` and `task.error_code == "ERR_NONE"` — a
-   success carrying a non-zero code is a contradiction, not a pass;
-3. `skills/verify.jsonl` contains a parseable measurement. An absent measurement is a
-   failure, because "not measured" is not "measured good";
-4. if `skills/place.jsonl` also carries a measurement, `|place - verify|` must be
-   within `--max-delta-mm` (default 1.0 mm). A larger gap means one of the two is stale
-   or wrong, and accepting either would launder a real error;
-5. `task.final_position_error_m` is informational: dual-object tasks do not report it,
-   so absence is a warning, never a failure.
+1. The runner records `status=PASS`, the expected task count and no negative
+   control. Its normalized configuration digest must match `params.yaml`.
+2. The client and task server agree on the goal UUID, task evidence ID, trace,
+   success, error code, assignment status and final errors. Skip-verify and
+   residual or unknown carry are not accepted.
+3. Every physical step consumes one skill row by evidence ID, object and order.
+   The checker retains failed attempts. It permits eligible failed picks and
+   measured verification mismatches followed by successful re-observation
+   within the configured budget. This is deliberately stricter than the
+   historical runtime, which could re-verify after a missing observation.
+4. A lift must meet `box_follow_min_m` (normally 30 mm). PLACE must confirm
+   release, and both PLACE and VERIFY must independently fit their configured
+   tolerances. The distances are recomputed from **unrounded xyz values**.
+   A declared already-placed or completion shortcut can be `VERIFY_ONLY`:
+   that certifies the measured location, not a successful lift.
+5. The 3-D displacement from the released pose to the verified pose must be at
+   most `--max-delta-mm` (default 1 mm). Two poses 20 mm on opposite sides of
+   the goal have the same scalar error but are 40 mm apart. A radius-only
+   check would miss that motion.
 
-The tolerance itself is not re-applied here — `VerifyObject` already applied it when it
-produced `OUTCOME_VERIFIED` / `OUTCOME_MISMATCH`. What this gate adds is that the
-number the run reports agrees with the number the skill server logged, and that the
-skill server's number exists at all.
-
-A run that fails any of these is a failure even if every skill returned success
-(`docs/EVALUATION_METRICS.md:28-30`).
+No step relies on a human-readable `detail` string. These checks detect
+inconsistency between retained records; they do not authenticate an archive
+against a party able to rewrite every record and its digest. Preserve the
+original sealed archive and its receipt for byte-level integrity verification.
 
 ## 5. Running one task
 
@@ -255,83 +260,61 @@ until `/reset_motion_quarantine` succeeds.
 
 ## 6. `scripts/accept_run.py` — the per-run gate
 
-The gate reads artifacts only; it never asks the robot process whether it did well
-(`accept_run.py:1-14`).
+Requires Python 3.12 and PyYAML (tested with 6.0.3); no simulator or ROS.
+The gate is read-only except for the optional **new** report file. Run from
+the repository root:
 
 ```bash
-python3 scripts/accept_run.py <RUN_DIR> [--json <REPORT_PATH>] [--max-delta-mm MM]
+# Replay the tests against six historical positive slices, a real negative,
+# and explicitly synthetic contract checks. No setup or motion scripts run.
+python3 -m unittest discover -s scripts/tests -p 'test_accept_run.py' -v
+
+# For a new sim_smoke run, retain the whole run directory.
+python3 scripts/accept_run.py "$RUN_DIR" --json "$REPORT_PATH" --max-delta-mm 1
 ```
 
-`RUN_DIR` is either one run directory or a window label directory that holds exactly
-one `run-*` child; two or more `run-*` children is a failure rather than a choice
-(`accept_run.py:22-26, 109-125`). Exit codes: `0` accepted, `1` rejected, `2` usage or
-I/O error (`accept_run.py:34`).
+`RUN_DIR` can also be a directory with exactly one `run-*` child and no local
+`result.json`. Mixed or multiple runs are ambiguous and are rejected.
+An existing `--json` destination is never overwritten.
 
-| Flag | Meaning |
+| File | Purpose |
 | --- | --- |
-| `--json PATH` | Also write the report JSON to `PATH` (`accept_run.py:237-238, 253-260`). It does not replace the stdout line. |
-| `--max-delta-mm MM` | Largest tolerated `place`/`verify` disagreement in millimetres, default `1.0`; must be finite and non-negative (`accept_run.py:225, 239-244`). |
+| `result.json` | Versioned sim_smoke task receipts, goal, declared case and semantic profile digest |
+| `params.yaml` | Materialized object names, target zones, lift threshold, recovery budget and placement/verification tolerances |
+| `skills/task_fsm.jsonl` | One single-object task, or two ordered tasks for a regrasp |
+| `skills/demo_runs.jsonl` | Used **instead** for a dual-object run; includes both objects' steps |
+| `skills/pick.jsonl`, `skills/place.jsonl` | Lift, release and post-drop coordinates; not required for a verify-only path |
+| `skills/verify.jsonl` | Per-object measured/expected coordinates, error, tolerance and typed verdict |
 
-Expected `RUN_DIR` layout — this is the layout `scripts/sim_profile.py` produces by
-pointing every skill server's `log_dir` at `<run>/skills`
-(`sim_profile.py:117`), and `scripts/sim_smoke.py` fills it:
+Only the standard sim_smoke layout is graded. Each step, including an earlier
+failed attempt, must have its own matching evidence. The checker does not
+follow archived absolute log paths. The first and second regrasp tasks are
+checked separately, even though they manipulate the same object. An assignment
+to B in a single-object task still uses task label A: the object name comes
+from the assigned goal, not the letter.
 
-```
-RUN_DIR/
-  result.json            # {"status": "...", "task": {...}}
-  skills/
-    place.jsonl          # one JSON object per place attempt, from place_server
-    verify.jsonl         # one JSON object per verify attempt, from verify_server
-```
+Check the exit status and the JSON fields `pass`, `status` and `reasons`:
 
-`result.json` must be the **runner's** result object, not the raw action result:
-`status` is the runner's aggregate verdict and `task` is `w1_client.py`'s `RESULT`
-block (`sim_smoke.py:415, 523-536`; the client emits `outcome`, `error_code`,
-`evidence_id`, `final_position_error_m` at `w1_client.py:203-212`).
-The cycle record written by `run_demo_cycles.py` has different keys (`outcome` as an
-integer, `succeeded`) and is **not** accepted by this tool — see
-`docs/DEMO_GUIDE.md` §5.
+| Exit | Result |
+| --- | --- |
+| 0 | `PASS`: all assignments passed |
+| 1 | `REJECTED` for a contradiction, invalid input, or non-success; `INSUFFICIENT_EVIDENCE` for missing linkage or a legacy summary |
+| 2 | CLI usage, missing run directory, or report-writing error |
 
-What it reads (`accept_run.py:16-20`):
+The report's `assignments` list carries task number, tag, object, target pose,
+path, skill evidence IDs, failed-attempt count and measurement metrics. The
+top-level `metrics` values are populated only for one passing assignment.
+`place_verify_delta_mm` is the absolute difference of the scalar errors;
+`settle_shift_mm` is the actual 3-D shift used by the gate. Other metrics are
+`lift_mm`, `place_drop_mm`, `verify_error_mm`, and the action's
+`final_error_mm`. Numbers are rounded for reporting only.
 
-| Artifact | Field | Used for |
-| --- | --- | --- |
-| `result.json` | `status` | must equal `"PASS"` (`:176-177`) |
-| `result.json` | `task.outcome` | must equal `"OUTCOME_SUCCEEDED"` (`:182-184`) |
-| `result.json` | `task.error_code` | must equal `"ERR_NONE"` (`:185-187`) |
-| `result.json` | `task.final_position_error_m` | metric `final_error_mm`; absence is a warning (`:191-202`) |
-| `skills/verify.jsonl` | last line's `detail`, pattern `err=<num><unit>` | metric `verify_error_mm`; unparseable/missing is a failure (`:204-211`) |
-| `skills/place.jsonl` | last line's `detail`, pattern `drop error <num><unit>` | metric `place_drop_mm`; optional (`:213-220`) |
-
-Those `detail` strings are the ones the servers already write:
-`measured within 0.060m of expected (err=0.0130)` (`verify_server.py:106`) and
-`placed target_box_a: drop error 0.013m` (`place_server.py:478`). Only the **last**
-non-empty line is read; a truncated last line fails closed instead of falling back to
-an older row (`accept_run.py:84-106`).
-
-Verdict and metrics in the report:
-
-```json
-{
-  "pass": true,
-  "reasons": [],
-  "warnings": [],
-  "metrics": {"final_error_mm": 13.0, "place_drop_mm": 12.0,
-              "verify_error_mm": 12.0, "place_verify_delta_mm": 0.0},
-  "run_dir": "/abs/path/to/run-..."
-}
-```
-
-stdout is one line: `ACCEPT PASS <run_dir>` or `ACCEPT FAIL <run_dir> <reason> | ...`
-(`accept_run.py:262-267`). All defects are collected, so a run that fails for three
-reasons reports three reasons (`accept_run.py:12-14`).
-
-What the tool does **not** check: the per-object zone booleans (they are derived from
-the same VERIFY outcomes), the tolerance value itself, wall-clock, and whether the
-scene was frozen across runs (that is the window analyzer's job,
-`docs/PICK_PLACE_RELIABILITY.md:83-94`). Read `task.object_at_place` /
-`task.object_a_at_zone` / `task.object_b_at_zone` from `result.json` when you report
-them, and do not describe a tool PASS as a physics result beyond what §4.4 allows.
+Compatibility: older text-only summaries, cycle records, or exports missing
+the task log can no longer produce a PASS. The gate does **not** change past
+simulation results or turn a deliberately refused action into a failed safety
+test. Use the negative-control checker for that experiment. A result is not
+evidence of force, contact grasp, scene equivalence across runs, or independent
+re-execution. See §7 for the qualification limits.
 
 ## 7. Boundaries
 
@@ -367,5 +350,5 @@ them, and do not describe a tool PASS as a physics result beyond what §4.4 allo
 | Client action map | `w1_client.py:26-33` |
 | Cancel probe target | `cancel_integration.py:30` |
 | Referee doctrine | `setup/92_referee.py:1-20`; `docs/EVALUATION_METRICS.md:20-30` |
-| Gate implementation | `scripts/accept_run.py:16-34, 138-228, 231-267`; `scripts/tests/test_accept_run.py` |
+| Gate implementation | `scripts/accept_run.py`; `scripts/tests/test_accept_run.py` |
 | `n >= 50` freeze | `docs/PICK_PLACE_RELIABILITY.md:161`; `docs/LOCAL_SIM_ACCEPTANCE_20261108.md:49-50, 58` |

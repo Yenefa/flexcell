@@ -21,6 +21,15 @@ Gazebo Harmonic and planned/executed through MoveIt 2 - built so that an **agent
 > **Origin & motivation:** see [docs/ORIGIN.md](docs/ORIGIN.md) - why this project exists,
 > and how it relates to NVIDIA's Agent Skills (Development Plane) vs FlexCell (Runtime Plane).
 
+### Offline task acceptance
+
+Run `python3 -m unittest discover -s scripts/tests -p 'test_accept_run.py'`
+with Python 3.12 and PyYAML to check the archived and synthetic fixtures.
+For a new run, `python3 scripts/accept_run.py "$RUN_DIR"` checks every
+assignment from its original task and skill logs. Keep `params.yaml` and
+`skills/`: legacy summaries and text-only success messages are insufficient.
+[Evidence format, checks and limits](docs/ACCEPTANCE_INTERFACE.md#45-what-counts-as-pass).
+
 ## IYAIC 2026 competition
 
 Competition packaging lives in [competition/iyaic-2026/](competition/iyaic-2026/). It separates the
