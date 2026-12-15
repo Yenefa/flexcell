@@ -74,6 +74,8 @@ def reply(status=4, outcome=0, error=0, skill_status=1, *, verify=False, evidenc
                 OUTCOME_FAILED=2 if verify else 1, OUTCOME_CANCELED=3 if verify else 2)
     if verify:
         result.OUTCOME_MISMATCH = 1
+        result.has_measured_pose = outcome in (0, 1)
+        result.verified = outcome == 0
     return NS(status=status, result=result)
 
 
@@ -299,3 +301,19 @@ def test_confirmed_residual_carry_requires_a_fresh_clear_snapshot(rig):
 def test_result_request_limit_is_positive_integer(limit):
     with pytest.raises(ValueError, match='positive integer'):
         AcceptedGoalResult(Handle(), max_reads=limit)
+
+
+@pytest.mark.parametrize('key,bad', [
+    ('has_measured_pose', None), ('has_measured_pose', False), ('has_measured_pose', 1),
+    ('verified', None), ('verified', True), ('verified', 0)])
+def test_mismatch_is_not_a_default_missing_or_contradictory_observation(rig, key, bad):
+    transport, _, _ = rig
+    response = reply(4, 1, 0, 2, verify=True)
+    if bad is None:
+        delattr(response.result, key)
+    else:
+        setattr(response.result, key, bad)
+    assert not consistent_result(response)
+    result, error = transport.call(Client(Future(Handle(Future(response)))), 'v', 'VERIFY', 1.)
+    assert result is None and 'inconsistent terminal' in error
+    assert transport.pending

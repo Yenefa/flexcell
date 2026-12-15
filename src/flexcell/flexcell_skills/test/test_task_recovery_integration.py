@@ -350,3 +350,24 @@ def test_resume_independently_verifies_without_motion_on_a_clear_arm(tmp_path):
     assert result.outcome == 0 and result.object_at_place
     assert not node._cli_pick.goals and not node._cli_place.goals
     assert len(node._cli_verify.goals) == 1 and states[-1] == 'IDLE'
+
+
+@pytest.mark.parametrize('bad_flag', ['verified', 'has_measured_pose'])
+def test_unmeasured_or_contradictory_resume_probe_cannot_trigger_repick(tmp_path, bad_flag):
+    node, _, states = task(tmp_path)
+    node._policy = ResumePolicy(FSMPolicy())
+    initial = observe('o')
+    initial.value.replies[0].value.result.world_state.objects[0].pose = _pose(.12, -.15)
+    node._cli_observe = Client(initial, observe('must-not-run'))
+    mismatch = verify('v', mismatch=True)
+    result = mismatch.value.replies[0].value.result
+    setattr(result, bad_flag, not getattr(result, bad_flag))
+    node._cli_verify = Client(mismatch)
+    failed = node._execute(goal())
+    assert failed.error_code == failed.ERR_SKILL_FAILED
+    assert 'inconsistent terminal' in failed.detail
+    assert states[-1] != 'IDLE' and node._has_pending_skill_goal()
+    assert len(node._cli_verify.goals) == len(node._cli_observe.goals) == 1
+    assert not node._cli_pick.goals and not node._cli_place.goals
+    node._poll_skill_quarantine()
+    assert states[-1] == 'IDLE' and failed.outcome == 1

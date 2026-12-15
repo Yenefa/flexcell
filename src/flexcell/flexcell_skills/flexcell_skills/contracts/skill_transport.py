@@ -39,7 +39,10 @@ def consistent_result(response):
         valid_code = r.error_code == 0
     elif r.outcome == getattr(r, 'OUTCOME_MISMATCH', None):
         expected = (_SUCCEEDED, STATUS_FAILURE)
-        valid_code = r.error_code == 0
+        # Only a measured mismatch may cause a failed Resume probe to
+        # reopen a first grasp. Missing evidence is not a mismatch.
+        valid_code = (r.error_code == 0 and getattr(r, 'has_measured_pose', None) is True
+                      and getattr(r, 'verified', None) is False)
     elif r.outcome == r.OUTCOME_CANCELED:
         expected = (_CANCELED, STATUS_CANCELED)
         valid_code = r.error_code == ERR_CANCELED
