@@ -50,7 +50,7 @@ from flexcell_skills.skill_contract import (
     check_pick, check_place, check_verify)
 from flexcell_skills.canonical_state import serialize_envelope
 from flexcell_skills.contracts.error_codes import task_abort_error_code
-from flexcell_skills.contracts.action_result import AcceptedGoalResult
+from flexcell_skills.contracts.skill_transport import SkillTransport
 from flexcell_skills.contracts.composite import (
     CompositeError, Journal, execute as execute_composite, prepare_plan)
 from flexcell_skills.contracts.composite_checkpoint import (
@@ -162,6 +162,8 @@ class TaskFsmServer(Node):
         # racy and mutually blind; RunDemo and RunPickPlace could run
         # concurrently on one robot)
         self._admission = threading.Lock()
+        self._transport_log = JsonlLog(self, gp('log_dir').value, 'skill_transport.jsonl')
+        self._skill_transport = SkillTransport(self._transport_log.write)
         self._seq = 0
 
         self._server = ActionServer(
@@ -258,6 +260,14 @@ class TaskFsmServer(Node):
             callback_group=ReentrantCallbackGroup())
         self._publish_task_state('IDLE')
 
+        # Stop confirmation must still be polled when simulation time pauses.
+        from rclpy.clock import Clock
+        from rclpy.clock_type import ClockType
+        self._transport_timer = self.create_timer(
+            0.5, self._poll_skill_quarantine,
+            clock=Clock(clock_type=ClockType.STEADY_TIME),
+            callback_group=ReentrantCallbackGroup())
+
         self._demo_server = ActionServer(
             self, RunDemo, 'run_demo',
             execute_callback=self._execute_demo,
@@ -294,10 +304,12 @@ class TaskFsmServer(Node):
             client.remove_pending_request(future)
             return None, 'carry snapshot timed out'
         response = future.result()
-        if response is None or not response.success:
+        if response is None or response.success is not True:
             return None, 'carry snapshot rejected: %s' % getattr(
                 response, 'detail', 'no reply')
-        return bool(response.state.engaged), response.detail
+        if type(response.state.engaged) is not bool:
+            return None, 'carry snapshot missing an explicit engaged flag'
+        return response.state.engaged, response.detail
 
     def _call_skill(self, cli, goal, state, trace, rec, deadline_s, goal_handle=None, t0=None):
         """Call one skill; returns (result, None) or (None, detail)."""
@@ -307,47 +319,14 @@ class TaskFsmServer(Node):
             fb.state = state
             fb.elapsed_ms = int((time.monotonic() - t0) * 1000) if t0 else 0
             goal_handle.publish_feedback(fb)
-        if not cli.wait_for_server(timeout_sec=10.0):
-            return None, '%s skill server unavailable' % state
-        send = cli.send_goal_async(goal)
-        t0 = time.monotonic()
-        while not send.done():
-            if time.monotonic() - t0 > 15.0:
-                return None, '%s goal send timeout' % state
-            time.sleep(0.02)
-        gh = send.result()
-        if gh is None or not gh.accepted:
-            return None, '%s goal rejected' % state
-        rf = AcceptedGoalResult(gh)
-        while not rf.done():
-            if goal_handle is not None and goal_handle.is_cancel_requested:
-                # outer cancel: stop the skill's motion and surface its
-                # CANCELED result (audit P0-3 - skills used to run to
-                # completion while the caller waited)
-                gh.cancel_goal_async()
-                t_c = time.monotonic()
-                while not rf.done() and time.monotonic() - t_c < 15.0:
-                    time.sleep(0.05)
-                if not rf.done():
-                    return None, '%s canceled: stop confirmation timeout' % state
-                result = rf.result().result
-                rec['%s_result' % state.lower()] = {
-                    'outcome': int(result.outcome),
-                    'error_code': int(getattr(result, 'error_code', 0)),
-                    'detail': getattr(result, 'detail', ''),
-                }
-                return result, None
-            if time.monotonic() - t0 > deadline_s:
-                gh.cancel_goal_async()
-                return None, '%s result timeout (cancel sent)' % state
-            time.sleep(0.05)
-        result = rf.result().result
-        rec['%s_result' % state.lower()] = {
-            'outcome': int(result.outcome),
-            'error_code': int(getattr(result, 'error_code', 0)),
-            'detail': getattr(result, 'detail', ''),
-        }
-        return result, None
+        result, err = self._invoke_skill(cli, goal, state, goal_handle, deadline_s)
+        if result is not None:
+            rec['%s_result' % state.lower()] = {
+                'outcome': int(result.outcome),
+                'error_code': int(result.error_code),
+                'detail': result.detail,
+            }
+        return result, err
 
     def _execute(self, goal_handle):
         """Single-object tasks use the same policy/skill seam as RunDemo."""
@@ -372,44 +351,41 @@ class TaskFsmServer(Node):
             fb.state = label
             fb.elapsed_ms = int((time.monotonic() - t0) * 1000)
             goal_handle.publish_feedback(fb)
-        if not cli.wait_for_server(timeout_sec=10.0):
-            return None, '%s skill server unavailable' % label
-        send = cli.send_goal_async(goal)
-        t_send = time.monotonic()
-        while not send.done():
-            if time.monotonic() - t_send > 15.0:
-                return None, '%s goal send timeout' % label
-            time.sleep(0.02)
-        gh = send.result()
-        if gh is None or not gh.accepted:
-            return None, '%s goal rejected' % label
-        rf = AcceptedGoalResult(gh)
-        t_r = time.monotonic()
-        while not rf.done():
-            if goal_handle is not None and goal_handle.is_cancel_requested:
-                # outer cancel: stop the skill's motion and surface its
-                # CANCELED result (audit P0-3)
-                gh.cancel_goal_async()
-                t_c = time.monotonic()
-                while not rf.done() and time.monotonic() - t_c < 15.0:
-                    time.sleep(0.05)
-                if not rf.done():
-                    return None, '%s canceled: stop confirmation timeout' % label
-                return rf.result().result, None
-            if time.monotonic() - t_r > deadline_s:
-                gh.cancel_goal_async()
-                return None, '%s result timeout (cancel sent)' % label
-            time.sleep(0.05)
-        return rf.result().result, None
+        return self._invoke_skill(cli, goal, label, goal_handle, deadline_s)
+
+    def _transport(self):
+        # A few offline drivers construct the node using __new__.
+        if getattr(self, '_skill_transport', None) is None:
+            self._skill_transport = SkillTransport()
+        return self._skill_transport
+
+    def _invoke_skill(self, cli, goal, label, goal_handle, deadline_s):
+        return self._transport().call(
+            cli, goal, label, deadline_s,
+            canceled=lambda: goal_handle is not None and goal_handle.is_cancel_requested,
+            run_id=getattr(self, '_active_task_run_id', ''))
 
     def _has_pending_skill_goal(self):
-        """True while a skill goal's acceptance is unknown.
+        return self._transport().pending or bool(getattr(self, '_pending_skill_sends', {}))
 
-        This build has no goal-quarantine machinery, so there is never an
-        unconfirmed send; the hook exists so the composite path and the demo
-        path share one admission rule.
-        """
-        return bool(getattr(self, '_pending_skill_sends', {}))
+    def _arm_state(self):
+        transport = self._transport()
+        if transport.pending:
+            return transport.state
+        return 'BUSY' if self._has_pending_skill_goal() else 'IDLE'
+
+    def _poll_skill_quarantine(self):
+        # Serialize the timer with ALL admissions, including composites.
+        transport = self._transport()
+        if not transport.pending or not self._admission.acquire(blocking=False):
+            return
+        try:
+            before = transport.state
+            transport.poll(lambda: self._carry_engaged_snapshot()[0])
+            if transport.state != before:
+                self._publish_task_state(self._arm_state())
+        finally:
+            self._admission.release()
 
     def _execute_demo(self, goal_handle):
         return self._execute_plan(goal_handle, single=False)
@@ -579,9 +555,10 @@ class TaskFsmServer(Node):
                         'composite receipt failed: %s' % log_exc)
         finally:
             if owns_arm:
-                self._publish_task_state(
-                    'BUSY' if self._has_pending_skill_goal() else 'IDLE')
-                self._admission.release()
+                try:
+                    self._publish_task_state(self._arm_state())
+                finally:
+                    self._admission.release()
             if journal is not None:
                 try:
                     journal.close()
@@ -602,7 +579,6 @@ class TaskFsmServer(Node):
         t0 = time.monotonic()
         goal = goal_handle.request
         self._seq += 1
-        terminal_residual_carry = False
         scenario = ('pick_place_v1' if single else
                     goal.scenario_id or 'week1_demo_v1')
         result_type = RunPickPlace.Result if single else RunDemo.Result
@@ -633,23 +609,25 @@ class TaskFsmServer(Node):
         planted_used = False
 
         def finish(outcome, error, detail):
-            nonlocal terminal_residual_carry
             res.outcome, res.error_code = outcome, error
             res.detail, res.fsm_trace, res.evidence_id = detail, trace, evidence
             residual_carry = False
             carry_state_unknown = False
             if outcome == result_type.OUTCOME_CANCELED:
-                engaged, carry_detail = self._carry_engaged_snapshot()
-                if engaged is None and getattr(self, '_carry_query', None) is not None:
+                try:
+                    engaged, carry_detail = self._carry_engaged_snapshot()
+                except Exception as exc:
+                    engaged, carry_detail = None, 'carry query failed: %s' % type(exc).__name__
+                if engaged is None:
                     carry_state_unknown = True
-                    terminal_residual_carry = True
+                    self._transport().hold_carry(run_id, engaged)
                     res.carry_state_unknown = True
                     detail = ('%s; carry state unknown after cancel; treating arm '
                               'as unsafe (%s)' % (detail, carry_detail or 'no snapshot'))
                     res.detail = detail
                 elif engaged:
                     residual_carry = True
-                    terminal_residual_carry = True
+                    self._transport().hold_carry(run_id, engaged)
                     res.residual_carry = True
                     detail = ('%s; residual carry engaged (%s); arm not returned '
                               'home' % (detail, carry_detail or 'carry held'))
@@ -662,6 +640,8 @@ class TaskFsmServer(Node):
                 'residual_carry': bool(residual_carry),
                 'carry_state_unknown': bool(carry_state_unknown),
                 'safety': safety_metrics(safety_evaluated, safety_rejected),
+                'transport_hold': (self._transport().snapshot()
+                                   if self._transport().pending else None),
             }
             ros_goal = getattr(goal_handle, 'goal_id', None)
             if ros_goal is not None:
@@ -709,14 +689,6 @@ class TaskFsmServer(Node):
                 self._log.write(log_record)
             else:
                 self._demo_log.write(log_record)
-            if owns_arm:
-                if residual_carry:
-                    self._publish_task_state('RESIDUAL_CARRY')
-                elif carry_state_unknown:
-                    self._publish_task_state('RESIDUAL_UNKNOWN')
-                else:
-                    self._publish_task_state(
-                        'BUSY' if self._has_pending_skill_goal() else 'IDLE')
             if outcome == result_type.OUTCOME_SUCCEEDED:
                 goal_handle.succeed()
             elif outcome == result_type.OUTCOME_CANCELED:
@@ -789,6 +761,11 @@ class TaskFsmServer(Node):
                     return finish(result_type.OUTCOME_CANCELED,
                                   result_type.ERR_CANCELED,
                                   'canceled (trace=%s)' % ','.join(trace))
+                if self._has_pending_skill_goal():
+                    # Stop even a nominally read-only VERIFY recovery: an
+                    # earlier goal can still be running or accepted late.
+                    return finish(result_type.OUTCOME_FAILED, result_type.ERR_SKILL_FAILED,
+                                  'skill held: %s' % self._transport().reason)
                 # completion is structural (all assignments verified), not a decision
                 verified_targets = {d.target for d in history
                                     if d.action == ACTION_VERIFY and d.outcome == 0}
@@ -936,6 +913,17 @@ class TaskFsmServer(Node):
                                     if r is not None else None),
                         detail=(err or getattr(r, 'detail', '')),
                         evidence_id=o_evidence)
+                    o_ok = (err is None and r is not None and
+                            o_outcome == Observe.Result.OUTCOME_SUCCEEDED and
+                            int(r.error_code) == Observe.Result.ERR_NONE)
+                    # The VERIFY recipe ignores the refresh verdict for control,
+                    # but it must not drop the invocation from the receipt.
+                    steps.append({'state': label, 'skill': 'observe',
+                                  'ok': o_ok, 'error': '' if o_ok else err or getattr(r, 'detail', ''),
+                                  'attempt': vattempt if verify_refresh else attempt,
+                                  'outcome': o_outcome if r is not None else None,
+                                  'error_code': int(r.error_code) if r is not None else None,
+                                  'evidence_id': o_evidence})
                     if verify_refresh:
                         # frozen behavior: the verify-path reobserve result is
                         # ignored - the re-verify decides
@@ -945,11 +933,6 @@ class TaskFsmServer(Node):
                             world_revision=last_world_revision,
                             evidence_id=o_evidence))
                         continue
-                    o_ok = (err is None and r is not None and
-                            o_outcome == Observe.Result.OUTCOME_SUCCEEDED and
-                            int(r.error_code) == Observe.Result.ERR_NONE)
-                    steps.append({'state': label, 'skill': 'observe',
-                                  'ok': o_ok, 'error': err or '', 'attempt': attempt})
                     if not o_ok:
                         if goal_handle.is_cancel_requested:
                             return finish(result_type.OUTCOME_CANCELED,
@@ -1237,9 +1220,12 @@ class TaskFsmServer(Node):
                           result_type.ERR_SKILL_FAILED, crash_detail(exc))
         finally:
             if owns_arm:
-                self._admission.release()
-                if not terminal_residual_carry:
-                    self._publish_task_state('IDLE')
+                # Publish while still owning admission. A later task cannot
+                # race this final report and have its BUSY overwritten by IDLE.
+                try:
+                    self._publish_task_state(self._arm_state())
+                finally:
+                    self._admission.release()
 
 
 def main(args=None):

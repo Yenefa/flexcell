@@ -40,19 +40,20 @@ class LateGoalCleanup:
                     if not self._future.done():
                         return False
                     handle = self._future.result()
-                if handle is None:
+                if handle is None or type(handle.accepted) is not bool:
                     raise RuntimeError('late goal acceptance is unknown')
                 if not handle.accepted:
                     self._emit(event='late_goal_rejected')
                     self.resolved = True
                     return True
                 handle.cancel_goal_async()
-                self._result = AcceptedGoalResult(handle)
+                # Polling can outlive a task indefinitely; bound pending RPCs.
+                self._result = AcceptedGoalResult(handle, max_reads=4)
                 self._emit(event='late_goal_cancel_sent')
             if not self._result.done():
                 return False
             response = self._result.result()
-            if response.status not in (4, 5, 6):
+            if type(response.status) is not int or response.status not in (4, 5, 6):
                 raise RuntimeError('late goal result is not terminal')
             self._emit(event='late_goal_terminal', status=response.status)
             self.resolved = True

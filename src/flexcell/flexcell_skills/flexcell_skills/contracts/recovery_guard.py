@@ -15,7 +15,11 @@ from collections import Counter
 from dataclasses import dataclass
 
 from flexcell_skills.contracts.error_codes import canonicalize
-from flexcell_skills.contracts.recovery import RECIPE_PICK, RECIPE_VERIFY, recovery_eligible
+from flexcell_skills.contracts.recovery import (
+    RECIPE_PICK,
+    RECIPE_VERIFY,
+    recovery_eligible,
+)
 from flexcell_skills.decision_policy import HistoryRecord
 
 BUDGET_EXHAUSTED = 'recovery_budget_exhausted'

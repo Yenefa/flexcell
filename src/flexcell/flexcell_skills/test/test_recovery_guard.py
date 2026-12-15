@@ -1,14 +1,23 @@
 """Policy-independent recovery and routing tests. No ROS or network."""
-from dataclasses import replace
 import itertools
 import unittest
+from dataclasses import replace
 
 from flexcell_skills.contracts.error_codes import ERR_SAFETY_REJECTED
 from flexcell_skills.contracts.recovery_guard import (
-    BUDGET_EXHAUSTED, review_recovery, validate_recovery)
+    BUDGET_EXHAUSTED,
+    review_recovery,
+    validate_recovery,
+)
 from flexcell_skills.contracts.safety_gate import rejection_canonical_code, validate
 from flexcell_skills.decision_policy import (
-    ACTION_ALL, Constraints, Decision, FSMPolicy, HistoryRecord, TaskGoal)
+    ACTION_ALL,
+    Constraints,
+    Decision,
+    FSMPolicy,
+    HistoryRecord,
+    TaskGoal,
+)
 from flexcell_skills.hybrid_policy import HybridRouter
 from flexcell_skills.resume_policy import ResumePolicy
 

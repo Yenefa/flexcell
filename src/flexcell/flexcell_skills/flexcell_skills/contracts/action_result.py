@@ -11,7 +11,10 @@ class AcceptedGoalResult:
     This helper only calls get_result_async on the same accepted goal handle.
     """
 
-    def __init__(self, goal_handle, retry_interval_s=5.0, clock=None):
+    def __init__(self, goal_handle, retry_interval_s=5.0, clock=None, *, max_reads=None):
+        if max_reads is not None and (type(max_reads) is not int or max_reads < 1):
+            raise ValueError('result read limit must be a positive integer')
+        self._max_reads = max_reads
         self._goal = goal_handle
         self._clock = clock or time.monotonic
         if retry_interval_s <= 0:
@@ -28,7 +31,8 @@ class AcceptedGoalResult:
         if any(future.done() for future in self._reads):
             return True
         now = self._clock()
-        if now >= self._next_read:
+        if now >= self._next_read and (
+                self._max_reads is None or self.request_count < self._max_reads):
             self._reads.append(self._goal.get_result_async())
             self._next_read = now + self._interval
         return any(future.done() for future in self._reads)
